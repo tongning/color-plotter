@@ -447,19 +447,19 @@ document.querySelector('#app').onload = async ({ target }) => {
     const nHandleMoved = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'n');
     check(Math.abs(nHandleMoved.x - moveBoxAfter.maxX * rotCw) < 2 && Math.abs(nHandleMoved.y - (moveBoxAfter.minY + moveBoxAfter.maxY) / 2 * rotCh) < 2, 'After moving a rotated group the top handle is still on the right side of the moved box');
     w.undo();
-    // Arrow keys nudge the selection: 1 mm, or 10 mm with Shift, and
+    // Arrow keys nudge the selection: 0.2 mm, or 2 mm with Shift, and
     // the nudges are undoable.
     w.undo(); // back to the unrotated shape for the nudge checks
     evaluate('setDrawingTool("select"); selectStrokes(state.strokes); render();');
     w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     const nudged = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
-    check(Math.abs(nudged.x - (0.2 + 1 / 118)) < 0.001 && Math.abs(nudged.y - 0.2) < 0.001, 'ArrowRight nudges the selection 1 mm right');
+    check(Math.abs(nudged.x - (0.2 + 0.2 / 118)) < 0.001 && Math.abs(nudged.y - 0.2) < 0.001, 'ArrowRight nudges the selection 0.2 mm right');
     w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, bubbles: true }));
     const nudgedBig = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
-    check(Math.abs(nudgedBig.x - (0.2 + 1 / 118)) < 0.001 && Math.abs(nudgedBig.y - (0.2 + 10 / 140)) < 0.001, 'Shift+ArrowDown nudges the selection 10 mm down');
+    check(Math.abs(nudgedBig.x - (0.2 + 0.2 / 118)) < 0.001 && Math.abs(nudgedBig.y - (0.2 + 2 / 140)) < 0.001, 'Shift+ArrowDown nudges the selection 2 mm down');
     w.undo();
     const nudgeUndo1 = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
-    check(Math.abs(nudgeUndo1.y - 0.2) < 0.001 && Math.abs(nudgeUndo1.x - (0.2 + 1 / 118)) < 0.001, 'Undoing a nudge restores the previous position');
+    check(Math.abs(nudgeUndo1.y - 0.2) < 0.001 && Math.abs(nudgeUndo1.x - (0.2 + 0.2 / 118)) < 0.001, 'Undoing a nudge restores the previous position');
     w.undo();
     const nudgeUndo2 = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
     check(Math.abs(nudgeUndo2.x - 0.2) < 0.001 && Math.abs(nudgeUndo2.y - 0.2) < 0.001, 'Undoing the second nudge restores the original position');
@@ -471,7 +471,7 @@ document.querySelector('#app').onload = async ({ target }) => {
     const frameBeforeNudge = JSON.parse(evaluate('JSON.stringify(state.groupFrames["import-rot"])'));
     w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     const frameAfterNudge = JSON.parse(evaluate('JSON.stringify(state.groupFrames["import-rot"])'));
-    check(Math.abs(frameAfterNudge.cxMm - (frameBeforeNudge.cxMm + 1)) < 0.01 && Math.abs(frameAfterNudge.cyMm - frameBeforeNudge.cyMm) < 0.01, 'Nudging a rotated group moves its stored frame with it');
+    check(Math.abs(frameAfterNudge.cxMm - (frameBeforeNudge.cxMm + 0.2)) < 0.01 && Math.abs(frameAfterNudge.cyMm - frameBeforeNudge.cyMm) < 0.01, 'Nudging a rotated group moves its stored frame with it');
     const nudgeBoxAfter = JSON.parse(evaluate('JSON.stringify(groupBBox(selectionStrokes()))'));
     const nHandleNudged = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'n');
     check(Math.abs(nHandleNudged.x - nudgeBoxAfter.maxX * rotCw) < 2, 'After nudging a rotated group the box still tracks it');
@@ -484,10 +484,10 @@ document.querySelector('#app').onload = async ({ target }) => {
     const centreBefore = JSON.parse(evaluate('JSON.stringify(selectionGeometry().centre)'));
     w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
     const centreRight = JSON.parse(evaluate('JSON.stringify(selectionGeometry().centre)'));
-    check(Math.abs(centreRight.x - (centreBefore.x + landW2 / 140)) < 2 && Math.abs(centreRight.y - centreBefore.y) < 2, 'In landscape view ArrowRight moves the selection right on screen');
+    check(Math.abs(centreRight.x - (centreBefore.x + landW2 * 0.2 / 140)) < 2 && Math.abs(centreRight.y - centreBefore.y) < 2, 'In landscape view ArrowRight moves the selection right on screen');
     w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
     const centreDown = JSON.parse(evaluate('JSON.stringify(selectionGeometry().centre)'));
-    check(Math.abs(centreDown.y - (centreRight.y + landH2 / 118)) < 2 && Math.abs(centreDown.x - centreRight.x) < 2, 'In landscape view ArrowDown moves the selection down on screen');
+    check(Math.abs(centreDown.y - (centreRight.y + landH2 * 0.2 / 118)) < 2 && Math.abs(centreDown.x - centreRight.x) < 2, 'In landscape view ArrowDown moves the selection down on screen');
     w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').click();
     const sample = new URLSearchParams(location.search).get('sample');
     if (sample) {

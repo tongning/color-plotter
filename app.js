@@ -1940,7 +1940,7 @@ function deleteSelection() {
   updateUi();
 }
 
-// Arrow keys nudge the selection, PowerPoint-style: 1 mm, or 10 mm
+// Arrow keys nudge the selection, PowerPoint-style: 0.2 mm, or 2 mm
 // with Shift. The move is clamped like a drag so the group can't be
 // nudged entirely off the bed.
 function nudgeSelection(dxMm, dyMm) {
@@ -3525,7 +3525,7 @@ window.addEventListener("keydown", (event) => {
   if ((key === "delete" || key === "backspace") && state.drawingTool === "select") { deleteSelection(); return; }
   if (key.startsWith("arrow") && state.drawingTool === "select" && state.selection.length) {
     event.preventDefault();
-    const step = event.shiftKey ? 10 : 1;
+    const step = event.shiftKey ? 2 : 0.2;
     // Arrow keys move on screen, not in paper axes: in landscape view
     // the paper is turned, so right and down on screen are different
     // paper directions. The display turns counter-clockwise, so a
