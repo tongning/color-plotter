@@ -3897,7 +3897,8 @@ async function importSvgText(text, name, options = {}) {
   showView("draw");
   render(); updateUi();
   const tools = new Set(imported.map(toolForStroke));
-  showToast(`${additive ? "Added" : "Imported"} ${name} — ${imported.length} paths, ${tools.size} markers`);
+  const skipped = imported.skippedText > 0 ? `, ignored ${imported.skippedText} text label${imported.skippedText === 1 ? "" : "s"}` : "";
+  showToast(`${additive ? "Added" : "Imported"} ${name} — ${imported.length} paths, ${tools.size} markers${skipped}`);
   // NOTE: this does not hide #importProgress. The caller hides it last,
   // after re-enabling its own buttons, so the progress line's final
   // mutation happens with the buttons already restored (the browser

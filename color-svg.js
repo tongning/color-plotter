@@ -196,10 +196,17 @@
       const doc = frame.contentDocument;
       const allowed = new Set(["svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "style", "defs", "title", "desc"]);
       const attributes = new Set(["id", "class", "style", "d", "points", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "r", "cx", "cy", "viewBox", "preserveAspectRatio", "transform", "fill", "stroke", "stroke-width", "fill-rule", "color", "display", "visibility", "opacity", "fill-opacity", "stroke-opacity", "clip-path", "mask", "filter", "stroke-dasharray", "marker-start", "marker-mid", "marker-end"]);
+      // Text is ignored, not rejected: labels in a downloaded schematic
+      // (titles, dimensions, part numbers) are not plottable strokes, and
+      // failing the whole import over them blocks an otherwise good file.
+      // The count rides on the returned strokes so the import toast can
+      // say how many labels were dropped.
+      let skippedText = 0;
       function copy(node, inDefs = false) {
         if (!allowed.has(node.localName)) {
+          if (node.localName === "text") { if (!inDefs) skippedText++; return null; }
           if (["script", "metadata"].includes(node.localName) || inDefs) return null;
-          throw new Error(`SVG <${node.localName}> is unsupported. Convert text and symbols to paths; use solid colors without effects.`);
+          throw new Error(`SVG <${node.localName}> is unsupported. Convert symbols to paths; use solid colors without effects.`);
         }
         const result = doc.createElementNS("http://www.w3.org/2000/svg", node.localName);
         for (const attr of node.attributes) if (attributes.has(attr.name)) result.setAttribute(attr.name, attr.value);
@@ -401,6 +408,7 @@
       const strokes = [];
       for (const out of ordered) strokes.push(...out);
       if (!strokes.length) throw new Error("This SVG has no visible, supported paths to plot.");
+      strokes.skippedText = skippedText;
       return strokes;
     } finally { frame.remove(); }
   }
