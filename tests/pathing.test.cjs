@@ -18,8 +18,11 @@ function extract(name) {
   return src.slice(start, i + 1);
 }
 const dimensions = () => ({ width: 118, height: 140 });
+// plotPoint reads the physical (portrait) bed, which normalizes the
+// stored dimensions, so wire physicalBed to the stub dimensions too.
+const physicalBed = new Function('dimensions', `return ${extract('physicalBed')}`)(dimensions);
 const distance = new Function(`return ${extract('distance')}`)();
-const plotPoint = new Function('dimensions', `return ${extract('plotPoint')}`)(dimensions);
+const plotPoint = new Function('physicalBed', `return ${extract('plotPoint')}`)(physicalBed);
 const orderByNearestNeighbour = new Function('distance', 'plotPoint', `return ${extract('orderByNearestNeighbour')}`)(distance, plotPoint);
 
 // Simulate the pen the way generateGcode does: first stroke from its start,

@@ -19,9 +19,13 @@ function extract(name) {
 const shiftConstrain = new Function(`return ${extract('shiftConstrain')}`)();
 const markerPalette = ['#000000', '#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff', '#00ffff', '#ffffff'];
 function makeShapeStroke(width, height) {
-  return new Function('shiftConstrain', 'dimensions', 'markerPalette', 'activeMarker',
+  // shapeStroke reads the physical (portrait) bed, which normalizes
+  // the stored dimensions, so wire physicalBed to the stub dimensions.
+  const dimensions = () => ({ width, height });
+  const physicalBed = new Function('dimensions', `return ${extract('physicalBed')}`)(dimensions);
+  return new Function('shiftConstrain', 'physicalBed', 'markerPalette', 'activeMarker',
     `return ${extract('shapeStroke')}`)(
-    shiftConstrain, () => ({ width, height }), markerPalette, 0);
+    shiftConstrain, physicalBed, markerPalette, 0);
 }
 const approx = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps;
 

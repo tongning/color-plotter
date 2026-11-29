@@ -164,6 +164,9 @@ function restoreAppSettings() {
     if (input.type === "checkbox") input.checked = Boolean(stored[id]);
     else input.value = String(stored[id]);
   }
+  // The stored settings are never rewritten here: what the user saved
+  // is what loads. The orientation is derived from the Width/Height,
+  // not stored separately, so it can never disagree with the bed.
 }
 
 function saveAppSettings() {
@@ -194,6 +197,59 @@ function dimensions() {
   };
 }
 
+// The orientation is derived from the bed dimensions, never stored
+// separately: the shorter dimension is the width in portrait and the
+// height in landscape. Deriving it means the buttons can never
+// disagree with the bed — there is no separate setting to drift.
+function bedOrientation() {
+  const { width, height } = dimensions();
+  return width > height ? "landscape" : "portrait";
+}
+
+// The physical bed the plotter draws on. The machine's bed is a fixed
+// portrait rectangle; which of the two dimensions is shorter only
+// decides how it is displayed, never the coordinates sent to the
+// plotter. So the physical bed is always the portrait orientation of
+// the Width/Height inputs. The G-code, the import fit, and all the
+// geometry that works in millimetres use this, so toggling the view
+// can never change the plotted coordinates.
+function physicalBed() {
+  const { width, height } = dimensions();
+  return width <= height ? { width, height } : { width: height, height: width };
+}
+
+// The bed as drawn on screen: exactly the Width/Height inputs, so the
+// canvas is portrait when the width is the shorter dimension and
+// landscape when the height is.
+function displayDimensions() {
+  return dimensions();
+}
+
+// Normalized point (in the physical portrait frame) -> screen pixels on
+// the canvas. Landscape view turns the paper 90° counter-clockwise, so
+// a point (x, y) lands at (y, 1 - x) of the display bed. Counter-
+// clockwise is the turn that undoes the old bed toggle's clockwise
+// rotation of the drawing: a drawing the toggle turned to fit the
+// portrait bed appears upright in landscape view. Turning it clockwise
+// instead put that drawing upside down, which read as the Portrait and
+// Landscape buttons being flipped the wrong way around.
+function projectPoint(point) {
+  if (bedOrientation() === "landscape") {
+    return { x: point.y * state.canvasWidth, y: (1 - point.x) * state.canvasHeight };
+  }
+  return { x: point.x * state.canvasWidth, y: point.y * state.canvasHeight };
+}
+
+// Screen pixels on the canvas -> normalized point in the physical
+// portrait frame. The inverse of projectPoint, so drawing and selecting
+// in landscape view land on the same strokes as in portrait.
+function unprojectPoint(screenPoint) {
+  if (bedOrientation() === "landscape") {
+    return { x: 1 - screenPoint.y / state.canvasHeight, y: screenPoint.x / state.canvasWidth };
+  }
+  return { x: screenPoint.x / state.canvasWidth, y: screenPoint.y / state.canvasHeight };
+}
+
 function feeds() {
   return {
     draw: safeNumber($("#drawFeed").value, 18000, 1),
@@ -210,7 +266,7 @@ function distance(a, b) {
 }
 
 function plotPoint(point) {
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   // Canvas Y grows down; machines normally home to the lower-left origin.
   return { x: point.x * width, y: (1 - point.y) * height };
 }
@@ -536,9 +592,14 @@ function showView(name) {
 
 function normalizedEventPoint(event) {
   const bounds = canvas.getBoundingClientRect();
+  const screenPoint = {
+    x: event.clientX - bounds.left,
+    y: event.clientY - bounds.top,
+  };
+  const point = unprojectPoint(screenPoint);
   return {
-    x: Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
-    y: Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height)),
+    x: Math.max(0, Math.min(1, point.x)),
+    y: Math.max(0, Math.min(1, point.y)),
   };
 }
 
@@ -546,7 +607,7 @@ function normalizedEventPoint(event) {
 // on screen plots with the same proportions on the machine. Inline style
 // overrides the square default in styles.css.
 function updateBedAspect() {
-  const { width, height } = dimensions();
+  const { width, height } = displayDimensions();
   plottingBed.style.aspectRatio = `${width} / ${height}`;
   syncOrientationUI();
   fitBedToSpace();
@@ -586,7 +647,7 @@ function fitBedToSpace() {
   // so the size is stable while scrolling.
   const areaTopDoc = areaRect.top + window.scrollY;
   const availH = Math.max(0, window.innerHeight - areaTopDoc - 24);
-  const { width: bedW, height: bedH } = dimensions();
+  const { width: bedW, height: bedH } = displayDimensions();
   const scale = Math.min(availW / bedW, availH / bedH);
   const w = Math.max(1, Math.floor(bedW * scale));
   const h = Math.max(1, Math.floor(bedH * scale));
@@ -601,9 +662,13 @@ function fitBedToSpace() {
 
 // The bed is not necessarily square, so x and y scale separately.
 // height defaults to size for the square offscreen rasters (fill mask,
-// previews), which work in normalized coordinates.
-function drawStrokeOn(targetContext, size, stroke, lineWidth = 1.35, height = size) {
+// previews), which work in normalized coordinates. `project` maps a
+// normalized point to target pixels: the offscreen rasters pass nothing
+// (a plain scale), the main canvas passes projectPoint so the drawing
+// turns with the paper in landscape view.
+function drawStrokeOn(targetContext, size, stroke, lineWidth = 1.35, height = size, project = null) {
   if (!stroke.length) return;
+  const toPoint = project || ((point) => ({ x: point.x * size, y: point.y * height }));
   targetContext.strokeStyle = inkForStroke(stroke);
   targetContext.lineWidth = lineWidth;
   targetContext.lineJoin = "round";
@@ -611,32 +676,36 @@ function drawStrokeOn(targetContext, size, stroke, lineWidth = 1.35, height = si
   targetContext.beginPath();
   if (stroke.length === 1) {
     targetContext.fillStyle = inkForStroke(stroke);
-    targetContext.arc(stroke[0].x * size, stroke[0].y * height, Math.max(.68, lineWidth / 2), 0, Math.PI * 2);
+    const point = toPoint(stroke[0]);
+    targetContext.arc(point.x, point.y, Math.max(.68, lineWidth / 2), 0, Math.PI * 2);
     targetContext.fill();
     return;
   }
   if (stroke.shape) {
-    targetContext.moveTo(stroke[0].x * size, stroke[0].y * height);
+    const start = toPoint(stroke[0]);
+    targetContext.moveTo(start.x, start.y);
     for (let index = 1; index < stroke.length; index += 1) {
-      targetContext.lineTo(stroke[index].x * size, stroke[index].y * height);
+      const point = toPoint(stroke[index]);
+      targetContext.lineTo(point.x, point.y);
     }
     targetContext.stroke();
     return;
   }
   // Quadratic curves through segment midpoints keep the live line smooth.
-  targetContext.moveTo(stroke[0].x * size, stroke[0].y * height);
+  const start = toPoint(stroke[0]);
+  targetContext.moveTo(start.x, start.y);
   for (let i = 1; i < stroke.length - 1; i += 1) {
-    const midX = (stroke[i].x + stroke[i + 1].x) / 2 * size;
-    const midY = (stroke[i].y + stroke[i + 1].y) / 2 * height;
-    targetContext.quadraticCurveTo(stroke[i].x * size, stroke[i].y * height, midX, midY);
+    const mid = toPoint({ x: (stroke[i].x + stroke[i + 1].x) / 2, y: (stroke[i].y + stroke[i + 1].y) / 2 });
+    const point = toPoint(stroke[i]);
+    targetContext.quadraticCurveTo(point.x, point.y, mid.x, mid.y);
   }
-  const last = stroke[stroke.length - 1];
-  targetContext.lineTo(last.x * size, last.y * height);
+  const last = toPoint(stroke[stroke.length - 1]);
+  targetContext.lineTo(last.x, last.y);
   targetContext.stroke();
 }
 
 function drawStroke(stroke) {
-  drawStrokeOn(ctx, state.canvasWidth, stroke, previewStrokeWidthPx(), state.canvasHeight);
+  drawStrokeOn(ctx, state.canvasWidth, stroke, previewStrokeWidthPx(), state.canvasHeight, projectPoint);
 }
 
 function render() {
@@ -860,7 +929,7 @@ function orderByNearestNeighbour(strokes) {
 // date freezes at the first build; it is only a comment.
 let gcodeCache = { fingerprint: null, text: "" };
 function gcodeFingerprint() {
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   const { draw, travel } = feeds();
   let h = 2166136261 >>> 0;
   const mix = (v) => { h ^= v >>> 0; h = Math.imul(h, 16777619) >>> 0; };
@@ -904,7 +973,7 @@ function clipStrokeToBed(stroke) {
 }
 
 function generateGcode() {
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   const { draw, travel } = feeds();
   const fingerprint = gcodeFingerprint();
   if (gcodeCache.fingerprint === fingerprint) return gcodeCache.text;  const date = new Date().toISOString();
@@ -1540,7 +1609,7 @@ function selectionAngle() {
 function selectionGeometry() {
   const strokes = selectionStrokes();
   if (!strokes.length) return null;
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   const box = groupBBox(strokes);
   if (!box) return null;
   const drag = state.selectDrag;
@@ -1560,10 +1629,12 @@ function selectionGeometry() {
     angle = 0;
   }
   const cos = Math.cos(angle), sin = Math.sin(angle);
-  // Local (u, v) in mm relative to the centre -> screen pixels.
-  const toScreen = (u, v) => ({
-    x: (cxMm + u * cos - v * sin) / width * state.canvasWidth,
-    y: (cyMm + u * sin + v * cos) / height * state.canvasHeight,
+  // Local (u, v) in mm relative to the centre -> screen pixels, through
+  // the display projection so the box turns with the paper in landscape
+  // view instead of staying upright.
+  const toScreen = (u, v) => projectPoint({
+    x: (cxMm + u * cos - v * sin) / width,
+    y: (cyMm + u * sin + v * cos) / height,
   });
   const hw = wMm / 2, hh = hMm / 2;
   const handles = [
@@ -1582,7 +1653,11 @@ function selectionGeometry() {
   // The handle sits 24 px beyond the top edge in the box's own frame,
   // flipping below the box when there is no room above it on the bed.
   const above = topY >= 32;
-  const offMm = 24 * height / Math.max(1, state.canvasHeight);
+  // 24 screen px along the box's local up-axis, in mm: the local
+  // v-axis runs down the display's vertical in portrait and across its
+  // horizontal in landscape, so the scale swaps with the view.
+  const viewSpan = bedOrientation() === "landscape" ? state.canvasWidth : state.canvasHeight;
+  const offMm = 24 * height / Math.max(1, viewSpan);
   const edge = above ? handles[1] : handles[5];
   const rot = above ? toScreen(0, -hh - offMm) : toScreen(0, hh + offMm);
   return {
@@ -1645,7 +1720,7 @@ function beginSelectDrag(point, handle) {
   // Snapshot here, not in the caller: every drag starts from a deep
   // copy of the pre-drag pane, so undo restores it exactly.
   snapshotDeep();
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   const group = strokes[0].group;
   // The drag carries its own live copy of the group's box frame, so
   // the box turns, moves, and grows with the group while it is
@@ -1694,7 +1769,7 @@ function updateSelectDrag(point, shift = false) {
   const drag = state.selectDrag;
   if (!drag) return;
   const strokes = selectionStrokes();
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   if (drag.handle === "rotate") {
     // Rotate about the pivot, replayed from the drag-start points.
     // Shift snaps the rotation to the nearest 15 degrees. The live
@@ -1872,7 +1947,7 @@ function nudgeSelection(dxMm, dyMm) {
   const strokes = selectionStrokes();
   const box = groupBBox(strokes);
   if (!box) return;
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   const minOverlapX = Math.max(0.1 * (box.maxX - box.minX), 0.01);
   const minOverlapY = Math.max(0.1 * (box.maxY - box.minY), 0.01);
   const dx = Math.max(minOverlapX - box.maxX, Math.min(1 - minOverlapX - box.minX, dxMm / width));
@@ -1881,6 +1956,14 @@ function nudgeSelection(dxMm, dyMm) {
   snapshotDeep();
   markGalleryCopyEdited();
   for (const stroke of strokes) for (const point of stroke) { point.x += dx; point.y += dy; }
+  // The live frame follows the move, so the box tracks the group — a
+  // nudge used to move the drawing out of its own selection box,
+  // because the frame centre never moved with the strokes.
+  const movedGroups = new Set(strokes.map((s) => s.group).filter(Boolean));
+  for (const group of movedGroups) {
+    const frame = state.groupFrames[group];
+    if (frame) { frame.cxMm += dx * width; frame.cyMm += dy * height; }
+  }
   render();
   updateUi();
 }
@@ -1919,7 +2002,7 @@ function shiftConstrain(tool, start, end, width, height) {
 
 function shapeStroke(tool, start, end, shift = false) {
   if (shift && (tool === "line" || tool === "rectangle" || tool === "ellipse")) {
-    const { width, height } = dimensions();
+    const { width, height } = physicalBed();
     end = shiftConstrain(tool, start, end, width, height);
   }
   let points;
@@ -1990,6 +2073,25 @@ function textStrokes(text, font, sizeMm, origin, width, height) {
   });
 }
 
+// Rotate normalized strokes 90° clockwise as seen on screen, around
+// a normalized centre, working in millimetres so the non-square bed
+// doesn't skew the turn. When text is placed in landscape view the
+// paper is turned, so text laid out the usual way (left-to-right in
+// the portrait frame) would read vertically on screen; turning it
+// clockwise in the portrait frame makes it read horizontally.
+function rotateStrokesCW(strokes, centre) {
+  const { width, height } = physicalBed();
+  const cx = centre.x * width, cy = centre.y * height;
+  for (const stroke of strokes) {
+    for (const point of stroke) {
+      const mx = point.x * width, my = point.y * height;
+      point.x = (cx - (my - cy)) / width;
+      point.y = (cy + (mx - cx)) / height;
+    }
+  }
+  return strokes;
+}
+
 // The text strokes that would land at `point` with the current text,
 // font, and size inputs, in the active marker color. Null when there is
 // nothing to place. Shared by the hover preview and the click-to-place.
@@ -1998,9 +2100,14 @@ function textPreviewStrokes(point) {
   if (!text.trim()) return null;
   const font = window.PlotterHershey && window.PlotterHershey.fonts[$("#textFont").value];
   const sizeMm = safeNumber($("#textSize").value, 10, 1);
-  const { width, height } = dimensions();
+  const { width, height } = physicalBed();
   const strokes = textStrokes(text, font, sizeMm, point, width, height);
   if (!strokes.length) return null;
+  // In landscape view the paper is turned, so text laid out
+  // left-to-right in the portrait frame would read vertically on
+  // screen. Turn it clockwise in the portrait frame so it reads
+  // horizontally in landscape view.
+  if (bedOrientation() === "landscape") rotateStrokesCW(strokes, point);
   for (const stroke of strokes) stroke.color = markerPalette[activeMarker];
   return strokes;
 }
@@ -3419,7 +3526,15 @@ window.addEventListener("keydown", (event) => {
   if (key.startsWith("arrow") && state.drawingTool === "select" && state.selection.length) {
     event.preventDefault();
     const step = event.shiftKey ? 10 : 1;
-    nudgeSelection(key === "arrowright" ? step : key === "arrowleft" ? -step : 0, key === "arrowdown" ? step : key === "arrowup" ? -step : 0);
+    // Arrow keys move on screen, not in paper axes: in landscape view
+    // the paper is turned, so right and down on screen are different
+    // paper directions. The display turns counter-clockwise, so a
+    // screen step right is a paper step down, and a screen step down
+    // is a paper step left; in portrait view the axes already match.
+    const screenDx = key === "arrowright" ? step : key === "arrowleft" ? -step : 0;
+    const screenDy = key === "arrowdown" ? step : key === "arrowup" ? -step : 0;
+    if (bedOrientation() === "landscape") nudgeSelection(-screenDy, screenDx);
+    else nudgeSelection(screenDx, screenDy);
     return;
   }
   if (toolKeys[key]) { setDrawingTool(toolKeys[key]); return; }
@@ -3573,15 +3688,9 @@ $("#logsPassword").addEventListener("keydown", (event) => {
 
 /* ---------- drawing area defaults ---------- */
 
-// Portrait when the bed is taller than (or as tall as) it is wide —
-// a square bed counts as portrait, so toggling from square to
-// landscape still has somewhere to go, and back again.
-function bedOrientation() {
-  const { width, height } = dimensions();
-  return height >= width ? "portrait" : "landscape";
-}
-
 function syncOrientationUI() {
+  // The active button follows the bed dimensions, which are the only
+  // source of the orientation: whichever dimension is shorter decides.
   const orientation = bedOrientation();
   for (const button of $$("#orientationToggle button")) {
     const active = button.dataset.orientation === orientation;
@@ -3590,57 +3699,29 @@ function syncOrientationUI() {
   }
 }
 
-// Swap the bed's width and height and rotate the artwork with the
-// paper, so the drawing keeps its physical shape instead of stretching:
-// portrait -> landscape turns clockwise, landscape -> portrait turns
-// back counter-clockwise, so toggling twice returns to the original.
-// Points stay in [0,1], so nothing leaves the bed. The undo entry
-// carries the old dimensions too (see captureUndoState), so undoing a
-// toggle restores the old bed size as well as the old strokes.
-function setBedOrientation(target) {
-  if (target === bedOrientation()) return;
+// The toggle swaps Width and Height, so the shorter dimension becomes
+// the one the target orientation needs. That is the user's explicit
+// action, so the swapped dimensions save like any other edit — the app
+// never rewrites them on its own. The drawing never moves and the
+// G-code is byte-identical in portrait and landscape, because the
+// plotter always draws on the portrait bed (physicalBed), so a toggle
+// can never push a coordinate out of bounds or scramble a line. No
+// undo entry: the toggle is a view change, not a drawing change.
+function setViewOrientation(target) {
   const { width, height } = dimensions();
-  state.undoStack.push(captureUndoState());
-  if (state.undoStack.length > 50) state.undoStack.shift();
-  state.redoStack = [];
-  const clockwise = target === "landscape";
-  const rotatePoint = (point) => clockwise
-    ? { x: 1 - point.y, y: point.x }
-    : { x: point.y, y: 1 - point.x };
-  const rotateStroke = (stroke) => {
-    for (const point of stroke) {
-      const rotated = rotatePoint(point);
-      point.x = rotated.x;
-      point.y = rotated.y;
-    }
-  };
-  for (const stroke of state.strokes) rotateStroke(stroke);
-  if (state.activeStroke) rotateStroke(state.activeStroke);
-  // The artwork turned with the paper, so the stored selection-box
-  // frames turn with it: each frame's centre rotates like a point, its
-  // width/height swap with the bed, and its angle gains the quarter
-  // turn, so a rotated group's box stays rotated with the group.
-  const turn = clockwise ? Math.PI / 2 : -Math.PI / 2;
-  for (const [group, frame] of Object.entries(state.groupFrames)) {
-    const nx = 1 - frame.cyMm / height;
-    const ny = frame.cxMm / width;
-    const angle = Math.atan2(Math.sin(frame.angle + turn), Math.cos(frame.angle + turn));
-    state.groupFrames[group] = { angle, cxMm: nx * height, cyMm: ny * width, wMm: frame.hMm, hMm: frame.wMm };
-  }
+  if ((target === "landscape") === (width > height)) return;
+  $("#workWidth").value = String(height);
+  $("#workHeight").value = String(width);
   state.textPreview = null;
   state.textPreviewPoint = null;
-  $("#workWidth").value = height;
-  $("#workHeight").value = width;
-  markGalleryCopyEdited();
   saveAppSettings();
   updateBedAspect();
   render();
-  updateUi();
-  logLine("APP", `bed orientation ${target} (${height} x ${width} mm)`);
+  logLine("APP", `view orientation ${target}`);
 }
 
 for (const button of $$("#orientationToggle button")) {
-  button.addEventListener("click", () => setBedOrientation(button.dataset.orientation));
+  button.addEventListener("click", () => setViewOrientation(button.dataset.orientation));
 }
 
 const DRAWING_AREA_DEFAULTS = [["#workWidth", 118], ["#workHeight", 118], ["#drawFeed", 18000], ["#travelFeed", 30000], ["#servoDelay", 25], ["#previewStrokeWidth", 1.35]];
@@ -3769,7 +3850,7 @@ for (const selector of ["#goSvg", "#importSvgButton"]) {
 // exactly on top of the last — drag the top one away with the select tool
 // to get at the layer underneath. Photo conversion replaces.
 async function importSvgText(text, name, options = {}) {
-  const { width: bedWidth, height: bedHeight } = dimensions();
+  const { width: bedWidth, height: bedHeight } = physicalBed();
   const importProgress = $("#importProgress");
   // importSvg yields between chunks, so this stays live on big files
   // instead of freezing the tab until the whole import lands.
@@ -3777,7 +3858,24 @@ async function importSvgText(text, name, options = {}) {
     importProgress.textContent = total > 0 ? `${label}… ${Math.round((done / total) * 100)}%` : `${label}…`;
     importProgress.classList.remove("hidden");
   };
-  const imported = PlotterColor.fitToBed(await PlotterColor.importSvg(text, svgFillStrokes, onProgress), bedWidth, bedHeight);
+  const parsed = await PlotterColor.importSvg(text, svgFillStrokes, onProgress);
+  let imported;
+  if (bedOrientation() === "landscape") {
+    // In landscape view the paper is turned, so an SVG fitted to the
+    // portrait bed would lie on its side on screen. Fit it to the
+    // display bed instead, then turn it back into the portrait frame:
+    // a display point (lx, ly) is the portrait point (1 - ly, lx).
+    // That keeps the import upright in landscape view.
+    const { width: dispW, height: dispH } = displayDimensions();
+    imported = PlotterColor.fitToBed(parsed, dispW, dispH);
+    for (const stroke of imported) for (const point of stroke) {
+      const lx = point.x, ly = point.y;
+      point.x = 1 - ly;
+      point.y = lx;
+    }
+  } else {
+    imported = PlotterColor.fitToBed(parsed, bedWidth, bedHeight);
+  }
   const groupId = nextGroupId();
   for (const stroke of imported) stroke.group = groupId;
   // Replace the current artwork only after the complete import succeeds.

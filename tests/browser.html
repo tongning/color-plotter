@@ -300,34 +300,94 @@ document.querySelector('#app').onload = async ({ target }) => {
     check(JSON.parse(w.localStorage.getItem('colorPlotter.settings.v1')).previewStrokeWidth === '3', 'Pen preview thickness persists in settings');
     w.document.querySelector('#drawingAreaReset').click();
     check(evaluate('previewStrokeWidthPx()') === 1.35, 'Drawing area reset restores the 1.35 px preview');
-    // Bed orientation toggle: swapping to landscape swaps the
-    // dimensions and rotates the artwork with the paper (clockwise),
-    // so it keeps its physical shape instead of stretching; undo
-    // restores both the strokes and the old bed size, redo re-applies.
+    // Orientation is derived from the bed dimensions, never stored
+    // separately: the shorter dimension is the width in portrait and
+    // the height in landscape. The toggle swaps Width and Height, so
+    // the buttons can never disagree with the bed — and the app never
+    // rewrites the stored settings on its own. The plotter always
+    // draws on the portrait bed (physicalBed), so the G-code is
+    // identical in both views and a toggle can never push a
+    // coordinate out of bounds or scramble a line.
     evaluate('document.querySelector("#workWidth").value = "118"; document.querySelector("#workHeight").value = "140"; updateBedAspect();');
-    check(evaluate('bedOrientation()') === 'portrait', 'A 118 x 140 bed reads as portrait');
-    check(w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').classList.contains('active'), 'Portrait button is active on a portrait bed');
+    check(w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').classList.contains('active'), 'Portrait button is active in portrait view');
+    check(evaluate('bedOrientation()') === 'portrait', 'The orientation is portrait when the width is the shorter dimension');
     evaluate('state.strokes = [[{x:0.2,y:0.2},{x:0.4,y:0.2},{x:0.4,y:0.3}]]; render();');
-    w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').click();
-    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:140,height:118}), 'Landscape toggle swaps the bed to 140 x 118');
-    check(evaluate('bedOrientation()') === 'landscape', 'Bed reads as landscape after the toggle');
-    const orientStrokes = JSON.parse(evaluate('JSON.stringify(state.strokes)'));
-    check(Math.abs(orientStrokes[0][0].x - 0.8) < 0.001 && Math.abs(orientStrokes[0][0].y - 0.2) < 0.001 && Math.abs(orientStrokes[0][1].x - 0.8) < 0.001 && Math.abs(orientStrokes[0][1].y - 0.4) < 0.001 && Math.abs(orientStrokes[0][2].x - 0.7) < 0.001 && Math.abs(orientStrokes[0][2].y - 0.4) < 0.001, 'Toggling to landscape rotates the artwork clockwise with the paper');
-    const orientGcode = w.generateGcode();
-    const oxs = [...orientGcode.matchAll(/X(-?[\d.]+)/g)].map(m => Number(m[1]));
-    const oys = [...orientGcode.matchAll(/Y(-?[\d.]+)/g)].map(m => Number(m[1]));
-    check(oxs.length > 0 && oxs.every(x => x >= 0 && x <= 140) && oys.every(y => y >= 0 && y <= 118), 'Rotated artwork still generates G-code inside the landscape bed');
-    w.undo();
-    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:118,height:140}), 'Undo restores the portrait bed size');
-    check(JSON.parse(evaluate('JSON.stringify(state.strokes)'))[0][0].x === 0.2, 'Undo restores the artwork before the rotation');
-    w.redo();
-    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:140,height:118}), 'Redo re-applies the landscape bed');
+    const gcodeBefore = w.generateGcode();
     const orientUndoLen = evaluate('state.undoStack.length');
+    const dispW = evaluate('state.canvasWidth');
+    const dispH = evaluate('state.canvasHeight');
+    const projected = JSON.parse(evaluate('JSON.stringify(projectPoint({x:0.2,y:0.2}))'));
+    check(Math.abs(projected.x - 0.2 * dispW) < 1 && Math.abs(projected.y - 0.2 * dispH) < 1, 'In portrait view a point projects to its own position');
+    w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').click();
+    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:140,height:118}), 'Landscape swaps the bed to 140 x 118');
+    check(evaluate('JSON.stringify(physicalBed())') === JSON.stringify({width:118,height:140}), 'The physical bed stays portrait at 118 x 140 in landscape view');
+    check(w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').classList.contains('active'), 'Landscape button is active once the height is the shorter dimension');
+    check(JSON.parse(evaluate('JSON.stringify(state.strokes)'))[0][0].x === 0.2, 'Landscape view leaves the strokes untouched');
+    check(w.generateGcode() === gcodeBefore, 'The G-code is identical in landscape view');
+    check(evaluate('state.undoStack.length') === orientUndoLen, 'Toggling the view adds no undo entry');
+    const landW = evaluate('state.canvasWidth');
+    const landH = evaluate('state.canvasHeight');
+    check(landW > landH, 'The canvas is landscape (wider than tall) in landscape view');
+    const projectedLand = JSON.parse(evaluate('JSON.stringify(projectPoint({x:0.2,y:0.2}))'));
+    check(Math.abs(projectedLand.x - 0.2 * landW) < 1 && Math.abs(projectedLand.y - 0.8 * landH) < 1, 'In landscape view the same point projects to the turned position');
+    // The view turns the paper counter-clockwise: a drawing stored
+    // rotated clockwise (the old bed toggle's direction) appears
+    // upright in landscape view instead of upside down. Its original
+    // top edge sits at paper x 0.65 and its bottom edge at 0.35, so
+    // the top edge must project above the bottom edge on screen.
+    const topEdge = JSON.parse(evaluate('JSON.stringify(projectPoint({x:0.65,y:0.5}))'));
+    const bottomEdge = JSON.parse(evaluate('JSON.stringify(projectPoint({x:0.35,y:0.5}))'));
+    check(topEdge.y < bottomEdge.y, 'In landscape view a clockwise-stored drawing appears upright, not upside down');
+    const roundTripped = JSON.parse(evaluate('JSON.stringify(unprojectPoint(projectPoint({x:0.2,y:0.2})))'));
+    check(Math.abs(roundTripped.x - 0.2) < 0.001 && Math.abs(roundTripped.y - 0.2) < 0.001, 'Unprojecting a projected point returns the original');
+    check(JSON.parse(w.localStorage.getItem('colorPlotter.settings.v1')).workWidth === '140' && JSON.parse(w.localStorage.getItem('colorPlotter.settings.v1')).workHeight === '118', 'The swapped dimensions save when the user clicks the toggle');
+    // The selection box turns with the paper too: the south-east
+    // handle of a selected group sits at the turned corner.
+    evaluate('setDrawingTool("select"); selectStrokes(state.strokes); render();');
+    const landSe = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'se');
+    check(Math.abs(landSe.x - 0.3 * landW) < 2 && Math.abs(landSe.y - 0.6 * landH) < 2, 'In landscape view the selection handles sit on the turned box');
     w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').click();
     check(evaluate('state.undoStack.length') === orientUndoLen, 'Clicking the already-active orientation is a no-op');
+    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:140,height:118}), 'Clicking the already-active orientation leaves the bed alone');
+    // Text placed in landscape view reads horizontally on screen,
+    // not vertically: it is turned clockwise in the portrait frame
+    // so the paper's turn brings it upright.
+    evaluate('document.querySelector("#textInput").value = "Hello";');
+    const landText = JSON.parse(evaluate('JSON.stringify(textPreviewStrokes({x:0.3,y:0.3}).flat().map((p) => projectPoint(p)))'));
+    const landTextW = Math.max(...landText.map((p) => p.x)) - Math.min(...landText.map((p) => p.x));
+    const landTextH = Math.max(...landText.map((p) => p.y)) - Math.min(...landText.map((p) => p.y));
+    check(landTextW > landTextH, 'Text placed in landscape view reads horizontally on screen');
+    // An SVG imported in landscape view is upright on screen, not
+    // lying on its side: it is fitted to the display bed and turned
+    // back into the portrait frame.
+    await w.importSvgText('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 20"><rect x="0" y="0" width="100" height="20" fill="none" stroke="black"/></svg>', 'wide-rect.svg');
+    const landSvg = JSON.parse(evaluate('JSON.stringify(state.strokes.flat().map((p) => projectPoint(p)))'));
+    const landSvgW = Math.max(...landSvg.map((p) => p.x)) - Math.min(...landSvg.map((p) => p.x));
+    const landSvgH = Math.max(...landSvg.map((p) => p.y)) - Math.min(...landSvg.map((p) => p.y));
+    check(landSvgW > landSvgH, 'An SVG imported in landscape view is upright on screen');
+    const gcodeLandSvg = w.generateGcode();
     w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').click();
-    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:118,height:140}), 'Toggling back restores the portrait bed');
-    check(JSON.parse(evaluate('JSON.stringify(state.strokes)'))[0][0].x === 0.2, 'Toggling back rotates the artwork back to its original position');
+    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:118,height:140}), 'Toggling back swaps the bed to 118 x 140');
+    check(w.generateGcode() === gcodeLandSvg, 'The G-code is still identical after toggling back');
+    const backW = evaluate('state.canvasWidth');
+    const backH = evaluate('state.canvasHeight');
+    const projectedBack = JSON.parse(evaluate('JSON.stringify(projectPoint({x:0.2,y:0.2}))'));
+    check(Math.abs(projectedBack.x - 0.2 * backW) < 1 && Math.abs(projectedBack.y - 0.2 * backH) < 1, 'Toggling back restores the portrait projection');
+    // The orientation follows the dimensions even without the toggle:
+    // typing a landscape bed makes Landscape active, and the canvas
+    // landscape, with the physical bed still portrait.
+    evaluate('document.querySelector("#workWidth").value = "140"; document.querySelector("#workHeight").value = "118"; updateBedAspect();');
+    check(w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').classList.contains('active'), 'Typing a landscape bed makes Landscape active');
+    check(evaluate('document.querySelector("#plottingBed").getBoundingClientRect().width') > evaluate('document.querySelector("#plottingBed").getBoundingClientRect().height'), 'Typing a landscape bed makes the canvas landscape');
+    check(evaluate('JSON.stringify(physicalBed())') === JSON.stringify({width:118,height:140}), 'The physical bed stays portrait with a landscape bed typed in');
+    // Loading the settings never rewrites them: a stored landscape
+    // bed loads exactly as saved, and the canvas is landscape.
+    evaluate('localStorage.setItem("colorPlotter.settings.v1", JSON.stringify({workWidth:"140", workHeight:"118"})); restoreAppSettings(); updateBedAspect();');
+    check(evaluate('document.querySelector("#workWidth").value') === '140' && evaluate('document.querySelector("#workHeight").value') === '118', 'Loading the settings leaves a stored landscape bed exactly as saved');
+    check(w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').classList.contains('active'), 'A stored landscape bed loads with Landscape active');
+    check(evaluate('document.querySelector("#plottingBed").getBoundingClientRect().width') > evaluate('document.querySelector("#plottingBed").getBoundingClientRect().height'), 'A stored landscape bed loads with a landscape canvas');
+    // Restore the portrait bed and view for the tests that follow.
+    evaluate('document.querySelector("#workWidth").value = "118"; document.querySelector("#workHeight").value = "140"; updateBedAspect(); saveAppSettings();');
     // Back from the draw view always returns to the main menu, even
     // when the drawing came from a premade or a saved drawing — it
     // used to drop into the premade gallery instead.
@@ -403,6 +463,32 @@ document.querySelector('#app').onload = async ({ target }) => {
     w.undo();
     const nudgeUndo2 = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
     check(Math.abs(nudgeUndo2.x - 0.2) < 0.001 && Math.abs(nudgeUndo2.y - 0.2) < 0.001, 'Undoing the second nudge restores the original position');
+    // Nudging a group that has a stored frame moves the frame with
+    // the strokes, so the selection box stays on the drawing instead
+    // of being left behind.
+    evaluate('setDrawingTool("select"); selectStrokes(state.strokes); render();');
+    evaluate('beginSelectDrag({x:0.25,y:0.25-0.3},"rotate"); updateSelectDrag({x:0.25+0.3,y:0.25}); endSelectDrag();');
+    const frameBeforeNudge = JSON.parse(evaluate('JSON.stringify(state.groupFrames["import-rot"])'));
+    w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    const frameAfterNudge = JSON.parse(evaluate('JSON.stringify(state.groupFrames["import-rot"])'));
+    check(Math.abs(frameAfterNudge.cxMm - (frameBeforeNudge.cxMm + 1)) < 0.01 && Math.abs(frameAfterNudge.cyMm - frameBeforeNudge.cyMm) < 0.01, 'Nudging a rotated group moves its stored frame with it');
+    const nudgeBoxAfter = JSON.parse(evaluate('JSON.stringify(groupBBox(selectionStrokes()))'));
+    const nHandleNudged = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'n');
+    check(Math.abs(nHandleNudged.x - nudgeBoxAfter.maxX * rotCw) < 2, 'After nudging a rotated group the box still tracks it');
+    // In landscape view the arrow keys move on screen, not in paper
+    // axes: right moves the selection right on screen, down moves it
+    // down on screen, even though the paper is turned.
+    w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').click();
+    const landW2 = evaluate('state.canvasWidth');
+    const landH2 = evaluate('state.canvasHeight');
+    const centreBefore = JSON.parse(evaluate('JSON.stringify(selectionGeometry().centre)'));
+    w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    const centreRight = JSON.parse(evaluate('JSON.stringify(selectionGeometry().centre)'));
+    check(Math.abs(centreRight.x - (centreBefore.x + landW2 / 140)) < 2 && Math.abs(centreRight.y - centreBefore.y) < 2, 'In landscape view ArrowRight moves the selection right on screen');
+    w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    const centreDown = JSON.parse(evaluate('JSON.stringify(selectionGeometry().centre)'));
+    check(Math.abs(centreDown.y - (centreRight.y + landH2 / 118)) < 2 && Math.abs(centreDown.x - centreRight.x) < 2, 'In landscape view ArrowDown moves the selection down on screen');
+    w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').click();
     const sample = new URLSearchParams(location.search).get('sample');
     if (sample) {
       w.testFillStrokes = await convert(await (await fetch(sample)).text());
