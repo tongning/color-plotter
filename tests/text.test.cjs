@@ -46,7 +46,7 @@ test('a single letter lands with its top-left at the click point', () => {
 });
 
 test('cap height matches the requested size in mm', () => {
-  for (const size of [5, 10, 20]) {
+  for (const size of [5, 10, 10.5, 20]) {
     const strokes = textStrokes('H', fonts.futural, size, { x: 0.1, y: 0.1 }, W, H);
     const b = bbox(strokes);
     assert.ok(approx((b.maxY - b.minY) * H, size, 0.01), `H height ${(b.maxY - b.minY) * H}mm != ${size}mm`);

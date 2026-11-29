@@ -547,6 +547,7 @@ function normalizedEventPoint(event) {
 function updateBedAspect() {
   const { width, height } = dimensions();
   plottingBed.style.aspectRatio = `${width} / ${height}`;
+  syncOrientationUI();
   fitBedToSpace();
 }
 
@@ -1421,11 +1422,12 @@ function markGalleryCopyEdited() {
   logLine("GALLERY", `working copy of ${state.galleryDrawing.id} changed; source drawing will not be updated`);
 }
 
-/* ---------- select tool: move/resize imported groups ---------- */
+/* ---------- select tool: move/resize/rotate imported groups and placed text ---------- */
 
 // Each import tags its strokes with one group id, so the select tool can
 // grab the whole import as one object, like an image in a doc. Placed
-// text blocks get their own prefix so they stay separate from imports.
+// text blocks get their own prefix so they stay separate from imports,
+// but they are selectable and transformable exactly like imports.
 function nextGroupId(prefix = "import") {
   state.importSeq += 1;
   return `${prefix}-${Date.now().toString(36)}-${state.importSeq}`;
@@ -1488,15 +1490,15 @@ function distanceToStroke(point, stroke) {
   return best;
 }
 
-// Selection only grabs imported SVG paths: freehand strokes, shapes, and
-// placed text are not objects to move around. Ungrouped strokes on top
-// are skipped, so clicking through a scribble onto an import still
-// selects the import underneath.
+// Selection grabs imported SVG paths and placed text blocks: freehand
+// strokes and shapes are not objects to move around. Ungrouped strokes
+// on top are skipped, so clicking through a scribble onto an import or
+// a text block still selects the group underneath.
 function selectableStrokeAt(point) {
   const threshold = 0.015;
   for (let i = state.strokes.length - 1; i >= 0; i--) {
     const stroke = state.strokes[i];
-    if (!stroke.group || !stroke.group.startsWith("import-")) continue;
+    if (!stroke.group || !(stroke.group.startsWith("import-") || stroke.group.startsWith("text-"))) continue;
     if (distanceToStroke(point, stroke) <= threshold) return stroke;
   }
   return null;
@@ -2072,6 +2074,11 @@ canvas.addEventListener("pointerdown", (event) => {
     snapshot();
     markGalleryCopyEdited();
     state.strokes = state.strokes.concat(strokes);
+    // Placed text behaves like an import: switch to the select tool with
+    // the new block selected, so it can be dragged, resized, and rotated
+    // right away with the same handles.
+    setDrawingTool("select");
+    selectStrokes(strokes);
     render();
     updateUi();
     logLine("DRAW", `text placed ${strokes.length} strokes`);
@@ -2173,8 +2180,8 @@ function undo() {
   if (!state.undoStack.length) return;
   markGalleryCopyEdited();
   clearSelection();
-  state.redoStack.push(state.strokes);
-  state.strokes = state.undoStack.pop();
+  state.redoStack.push(captureUndoState());
+  restoreUndoState(state.undoStack.pop());
   render();
   updateUi();
 }
@@ -2183,10 +2190,29 @@ function redo() {
   if (!state.redoStack.length) return;
   markGalleryCopyEdited();
   clearSelection();
-  state.undoStack.push(state.strokes);
-  state.strokes = state.redoStack.pop();
+  state.undoStack.push(captureUndoState());
+  restoreUndoState(state.redoStack.pop());
   render();
   updateUi();
+}
+
+// Undo entries are usually plain stroke arrays (snapshot/snapshotDeep).
+// Entries that also changed the bed size — the orientation toggle —
+// carry the dimensions too, so undoing one restores the old bed size
+// along with the old strokes; without that, the restored strokes would
+// be stretched by the new bed.
+function captureUndoState() {
+  const { width, height } = dimensions();
+  return { strokes: cloneStrokes(state.strokes), width, height };
+}
+
+function restoreUndoState(entry) {
+  if (Array.isArray(entry)) { state.strokes = entry; return; }
+  state.strokes = entry.strokes;
+  $("#workWidth").value = entry.width;
+  $("#workHeight").value = entry.height;
+  updateBedAspect();
+  saveAppSettings();
 }
 
 function clearDrawing() {
@@ -3357,6 +3383,65 @@ $("#logsPassword").addEventListener("keydown", (event) => {
 
 /* ---------- drawing area defaults ---------- */
 
+// Portrait when the bed is taller than (or as tall as) it is wide —
+// a square bed counts as portrait, so toggling from square to
+// landscape still has somewhere to go, and back again.
+function bedOrientation() {
+  const { width, height } = dimensions();
+  return height >= width ? "portrait" : "landscape";
+}
+
+function syncOrientationUI() {
+  const orientation = bedOrientation();
+  for (const button of $$("#orientationToggle button")) {
+    const active = button.dataset.orientation === orientation;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
+// Swap the bed's width and height and rotate the artwork with the
+// paper, so the drawing keeps its physical shape instead of stretching:
+// portrait -> landscape turns clockwise, landscape -> portrait turns
+// back counter-clockwise, so toggling twice returns to the original.
+// Points stay in [0,1], so nothing leaves the bed. The undo entry
+// carries the old dimensions too (see captureUndoState), so undoing a
+// toggle restores the old bed size as well as the old strokes.
+function setBedOrientation(target) {
+  if (target === bedOrientation()) return;
+  const { width, height } = dimensions();
+  state.undoStack.push(captureUndoState());
+  if (state.undoStack.length > 50) state.undoStack.shift();
+  state.redoStack = [];
+  const clockwise = target === "landscape";
+  const rotatePoint = (point) => clockwise
+    ? { x: 1 - point.y, y: point.x }
+    : { x: point.y, y: 1 - point.x };
+  const rotateStroke = (stroke) => {
+    for (const point of stroke) {
+      const rotated = rotatePoint(point);
+      point.x = rotated.x;
+      point.y = rotated.y;
+    }
+  };
+  for (const stroke of state.strokes) rotateStroke(stroke);
+  if (state.activeStroke) rotateStroke(state.activeStroke);
+  state.textPreview = null;
+  state.textPreviewPoint = null;
+  $("#workWidth").value = height;
+  $("#workHeight").value = width;
+  markGalleryCopyEdited();
+  saveAppSettings();
+  updateBedAspect();
+  render();
+  updateUi();
+  logLine("APP", `bed orientation ${target} (${height} x ${width} mm)`);
+}
+
+for (const button of $$("#orientationToggle button")) {
+  button.addEventListener("click", () => setBedOrientation(button.dataset.orientation));
+}
+
 const DRAWING_AREA_DEFAULTS = [["#workWidth", 118], ["#workHeight", 118], ["#drawFeed", 18000], ["#travelFeed", 30000], ["#servoDelay", 25], ["#previewStrokeWidth", 1.35]];
 
 $("#drawingAreaReset").addEventListener("click", () => {
@@ -3366,6 +3451,7 @@ $("#drawingAreaReset").addEventListener("click", () => {
   $("#servoDelayValue").textContent = `${servoDelayMs()} ms`;
   $("#previewStrokeWidthValue").textContent = `${previewStrokeWidthPx()} px`;
   saveAppSettings();
+  syncOrientationUI();
   render();
   updateUi();
   logLine("APP", "drawing area settings reset to defaults");

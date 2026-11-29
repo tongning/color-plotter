@@ -240,6 +240,51 @@ document.querySelector('#app').onload = async ({ target }) => {
     evaluate('state.strokes = state.strokes.concat([[{x:0.5,y:0.5},{x:0.6,y:0.5}]]); render();');
     check(evaluate('selectableStrokeAt({x:0.55,y:0.5})') === null, 'Freehand strokes are not selectable');
     check(evaluate('selectableStrokeAt({x:0.5,y:0.5})') !== null, 'Imported SVG paths are selectable through a freehand stroke on top');
+    // Placed text behaves like an import: 0.5 mm size steps, and once
+    // placed it is selected with the select tool, then draggable,
+    // resizable, and rotatable with the same handles.
+    check(w.document.querySelector('#textSize').step === '0.5', 'Text size steps in 0.5 mm');
+    evaluate('document.querySelector("#textInput").value = "H"; document.querySelector("#textSize").value = "10.5"; setDrawingTool("text")');
+    // Synthetic pointerdown: the handler calls setPointerCapture, which
+    // throws for a synthetic pointer, so stub it out for this click.
+    evaluate('canvas.setPointerCapture = function(){}; canvas.releasePointerCapture = function(){};');
+    const textRect = w.document.querySelector('#drawCanvas').getBoundingClientRect();
+    w.document.querySelector('#drawCanvas').dispatchEvent(new w.PointerEvent('pointerdown', { clientX: textRect.left + 0.2 * textRect.width, clientY: textRect.top + 0.2 * textRect.height, button: 0, bubbles: true }));
+    const textGroup = evaluate('state.strokes[state.strokes.length - 1].group');
+    check(typeof textGroup === 'string' && textGroup.startsWith('text-'), 'Placed text strokes carry a text group id');
+    check(evaluate('state.drawingTool') === 'select' && evaluate('state.selection.length') > 0, 'Placing text switches to the select tool with the text selected');
+    const textBox = evaluate('groupBBox(state.selection)');
+    check(Math.abs((textBox.maxY - textBox.minY) * 118 - 10.5) < 0.1, 'Placed text at 10.5 mm has a 10.5 mm cap height');
+    // Selectable through the select tool: a point on its first stroke hits.
+    const textPt = JSON.parse(evaluate('JSON.stringify(state.selection[0][0])'));
+    check(evaluate('selectableStrokeAt({x:' + textPt.x + ',y:' + textPt.y + '})') !== null, 'Placed text is selectable with the select tool');
+    // Corner resize scales the text about the opposite corner.
+    w.beginSelectDrag({ x: textBox.maxX, y: textBox.maxY }, 'se');
+    w.updateSelectDrag({ x: textBox.maxX - 0.03, y: textBox.maxY - 0.03 });
+    w.endSelectDrag();
+    const textResized = evaluate('groupBBox(state.selection)');
+    check(textResized.maxX < textBox.maxX && Math.abs(textResized.minX - textBox.minX) < 0.001 && textResized.maxX - textResized.minX < textBox.maxX - textBox.minX, 'Corner resize scales placed text about the opposite corner');
+    // Move drag moves the whole text block by the pointer delta.
+    const textBeforeMove = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    w.beginSelectDrag({ x: 0.4, y: 0.4 }, null);
+    w.updateSelectDrag({ x: 0.5, y: 0.45 });
+    w.endSelectDrag();
+    const textMoved = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    check(Math.abs(textMoved[0].x - textBeforeMove[0].x - 0.1) < 0.001 && Math.abs(textMoved[0].y - textBeforeMove[0].y - 0.05) < 0.001, 'Select drag moves placed text by the pointer delta');
+    // Rotation spins the text about the centre of its box.
+    const textRotBox = evaluate('groupBBox(state.selection)');
+    const tpcx = (textRotBox.minX + textRotBox.maxX) / 2, tpcy = (textRotBox.minY + textRotBox.maxY) / 2;
+    const textBeforeRot = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    const textRotStart = { x: tpcx, y: tpcy - 0.3 };
+    const textRot20 = { x: tpcx + 0.3 * Math.cos(-70 * Math.PI / 180), y: tpcy + 0.3 * Math.sin(-70 * Math.PI / 180) };
+    w.beginSelectDrag(textRotStart, 'rotate');
+    w.updateSelectDrag(textRot20);
+    w.endSelectDrag();
+    const textRotated = JSON.parse(evaluate('JSON.stringify(state.selection[0])'));
+    const a20 = 20 * Math.PI / 180, c20 = Math.cos(a20), s20 = Math.sin(a20);
+    const ox20 = textBeforeRot[0].x - tpcx, oy20 = textBeforeRot[0].y - tpcy;
+    check(Math.abs(textRotated[0].x - (tpcx + ox20 * c20 - oy20 * s20)) < 0.01 && Math.abs(textRotated[0].y - (tpcy + ox20 * s20 + oy20 * c20)) < 0.01, 'Rotate handle spins placed text about its centre by the dragged angle');
+    w.undo();
     w.showView('draw');
     const complexSvg = await (await fetch('fixtures/complex-fill.svg')).text();
     w.testFillStrokes = await convert(complexSvg);
@@ -255,6 +300,34 @@ document.querySelector('#app').onload = async ({ target }) => {
     check(JSON.parse(w.localStorage.getItem('colorPlotter.settings.v1')).previewStrokeWidth === '3', 'Pen preview thickness persists in settings');
     w.document.querySelector('#drawingAreaReset').click();
     check(evaluate('previewStrokeWidthPx()') === 1.35, 'Drawing area reset restores the 1.35 px preview');
+    // Bed orientation toggle: swapping to landscape swaps the
+    // dimensions and rotates the artwork with the paper (clockwise),
+    // so it keeps its physical shape instead of stretching; undo
+    // restores both the strokes and the old bed size, redo re-applies.
+    evaluate('document.querySelector("#workWidth").value = "118"; document.querySelector("#workHeight").value = "140"; updateBedAspect();');
+    check(evaluate('bedOrientation()') === 'portrait', 'A 118 x 140 bed reads as portrait');
+    check(w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').classList.contains('active'), 'Portrait button is active on a portrait bed');
+    evaluate('state.strokes = [[{x:0.2,y:0.2},{x:0.4,y:0.2},{x:0.4,y:0.3}]]; render();');
+    w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').click();
+    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:140,height:118}), 'Landscape toggle swaps the bed to 140 x 118');
+    check(evaluate('bedOrientation()') === 'landscape', 'Bed reads as landscape after the toggle');
+    const orientStrokes = JSON.parse(evaluate('JSON.stringify(state.strokes)'));
+    check(Math.abs(orientStrokes[0][0].x - 0.8) < 0.001 && Math.abs(orientStrokes[0][0].y - 0.2) < 0.001 && Math.abs(orientStrokes[0][1].x - 0.8) < 0.001 && Math.abs(orientStrokes[0][1].y - 0.4) < 0.001 && Math.abs(orientStrokes[0][2].x - 0.7) < 0.001 && Math.abs(orientStrokes[0][2].y - 0.4) < 0.001, 'Toggling to landscape rotates the artwork clockwise with the paper');
+    const orientGcode = w.generateGcode();
+    const oxs = [...orientGcode.matchAll(/X(-?[\d.]+)/g)].map(m => Number(m[1]));
+    const oys = [...orientGcode.matchAll(/Y(-?[\d.]+)/g)].map(m => Number(m[1]));
+    check(oxs.length > 0 && oxs.every(x => x >= 0 && x <= 140) && oys.every(y => y >= 0 && y <= 118), 'Rotated artwork still generates G-code inside the landscape bed');
+    w.undo();
+    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:118,height:140}), 'Undo restores the portrait bed size');
+    check(JSON.parse(evaluate('JSON.stringify(state.strokes)'))[0][0].x === 0.2, 'Undo restores the artwork before the rotation');
+    w.redo();
+    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:140,height:118}), 'Redo re-applies the landscape bed');
+    const orientUndoLen = evaluate('state.undoStack.length');
+    w.document.querySelector('#orientationToggle button[data-orientation="landscape"]').click();
+    check(evaluate('state.undoStack.length') === orientUndoLen, 'Clicking the already-active orientation is a no-op');
+    w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').click();
+    check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:118,height:140}), 'Toggling back restores the portrait bed');
+    check(JSON.parse(evaluate('JSON.stringify(state.strokes)'))[0][0].x === 0.2, 'Toggling back rotates the artwork back to its original position');
     const sample = new URLSearchParams(location.search).get('sample');
     if (sample) {
       w.testFillStrokes = await convert(await (await fetch(sample)).text());
