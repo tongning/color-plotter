@@ -328,6 +328,24 @@ document.querySelector('#app').onload = async ({ target }) => {
     w.document.querySelector('#orientationToggle button[data-orientation="portrait"]').click();
     check(evaluate('JSON.stringify(dimensions())') === JSON.stringify({width:118,height:140}), 'Toggling back restores the portrait bed');
     check(JSON.parse(evaluate('JSON.stringify(state.strokes)'))[0][0].x === 0.2, 'Toggling back rotates the artwork back to its original position');
+    // Back from the draw view always returns to the main menu, even
+    // when the drawing came from a premade or a saved drawing — it
+    // used to drop into the premade gallery instead.
+    const splashShown = () => !w.document.querySelector('#viewSplash').classList.contains('hidden');
+    const premadeShown = () => !w.document.querySelector('#viewPremade').classList.contains('hidden');
+    evaluate('state.premadeSource = "test.svg"; state.strokes = [[{x:0.1,y:0.1},{x:0.2,y:0.1}]]; showView("draw");');
+    w.document.querySelector('#backFromDraw').click();
+    check(splashShown() && !premadeShown(), 'Back from a premade drawing returns to the main menu, not the premade gallery');
+    check(evaluate('state.premadeSource') === null && evaluate('state.strokes.length') === 0, 'Back from a premade drawing clears it');
+    evaluate('state.galleryDrawing = { id: "test", strokes: [] }; state.strokes = [[{x:0.1,y:0.1},{x:0.2,y:0.1}]]; showView("draw");');
+    w.document.querySelector('#backFromDraw').click();
+    check(splashShown() && !premadeShown(), 'Back from a saved drawing returns to the main menu, not the premade gallery');
+    check(evaluate('state.galleryDrawing') === null && evaluate('state.strokes.length') === 0, 'Back from a saved drawing clears it');
+    evaluate('state.strokes = [[{x:0.1,y:0.1},{x:0.2,y:0.1}]]; showView("draw");');
+    w.document.querySelector('#backFromDraw').click();
+    check(splashShown(), 'Back from a freehand drawing returns to the main menu');
+    check(evaluate('state.strokes.length') === 1, 'Back from a freehand drawing keeps the drawing so Draw can resume it');
+    evaluate('showView("draw");');
     const sample = new URLSearchParams(location.search).get('sample');
     if (sample) {
       w.testFillStrokes = await convert(await (await fetch(sample)).text());

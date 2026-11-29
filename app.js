@@ -3263,12 +3263,15 @@ $("#goDraw").addEventListener("click", () => {
 $("#goSelfie").addEventListener("click", () => showView("selfie"));
 $("#goPremade").addEventListener("click", () => showView("premade"));
 $("#backFromDraw").addEventListener("click", () => {
+  // Back always returns to the main menu, wherever the drawing came
+  // from — opening a premade or a saved drawing used to drop back into
+  // the premade gallery instead. The session is still abandoned (its
+  // source and strokes are cleared, as before); only the destination
+  // changes. A plain freehand drawing is left alone, so Draw resumes it.
   if (state.galleryDrawing) {
     clearGalleryDrawing();
     clearSelection();
     state.strokes = [];
-    showView("premade");
-    updateUi();
   } else if (state.premadeSource) {
     setSquiggleSource(null);
     state.premadeSource = null;
@@ -3277,11 +3280,9 @@ $("#backFromDraw").addEventListener("click", () => {
     state.undoStack = [];
     state.redoStack = [];
     state.activeStroke = null;
-    showView("premade");
-    updateUi();
-  } else {
-    showView("splash");
   }
+  showView("splash");
+  updateUi();
 });
 $("#backFromSelfie").addEventListener("click", () => showView("splash"));
 $("#backFromPremade").addEventListener("click", () => showView("splash"));

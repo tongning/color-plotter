@@ -390,7 +390,7 @@ button.ghost:hover { background: #e8ebf2; }
 }
 
 /* Marker configuration and SVG conversion */
-#viewDraw .view-top { justify-content: space-between; align-items: center; }
+#viewDraw .view-top { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 /* Draw area: marker rail on the left, canvas in the middle, pen tools on the right */
 .draw-area { display: flex; gap: 12px; align-items: flex-start; justify-content: center; width: 100%; }
