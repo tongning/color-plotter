@@ -123,6 +123,7 @@ const state = {
   premadeSource: null,
   selection: [], // strokes currently selected with the select tool
   selectDrag: null, // in-progress move/resize drag, or null
+  groupFrames: {}, // per-group selection-box frame {angle, cxMm, cyMm, wMm, hMm}, so the box stays rotated with the group, PowerPoint-style. A group with no frame is unrotated and its box is its axis-aligned bounds.
   importSeq: 0, // counts imports, for unique group ids
   galleryDrawings: [],
   galleryDeleteMode: false,
@@ -650,16 +651,24 @@ function render() {
     for (const stroke of state.textPreview) drawStroke(stroke);
     ctx.restore();
   }
-  // Selection box with resize handles, like an image in a doc.
-  const box = groupBBox(selectionStrokes());
-  if (box) {
+  // Selection box with resize handles, like an image in a doc. The box
+  // is drawn in the group's own frame, so it turns with the group when
+  // the group is rotated instead of staying upright.
+  const geom = selectionGeometry();
+  if (geom) {
     ctx.save();
     ctx.strokeStyle = "#2563eb";
     ctx.lineWidth = 1.5;
     ctx.setLineDash([6, 4]);
-    ctx.strokeRect(box.minX * state.canvasWidth, box.minY * state.canvasHeight, (box.maxX - box.minX) * state.canvasWidth, (box.maxY - box.minY) * state.canvasHeight);
+    ctx.beginPath();
+    geom.corners.forEach((corner, index) => {
+      if (index === 0) ctx.moveTo(corner.x, corner.y);
+      else ctx.lineTo(corner.x, corner.y);
+    });
+    ctx.closePath();
+    ctx.stroke();
     ctx.setLineDash([]);
-    for (const handle of selectionHandles()) {
+    for (const handle of geom.handles) {
       ctx.fillStyle = "#ffffff";
       ctx.strokeStyle = "#2563eb";
       ctx.lineWidth = 1.5;
@@ -668,12 +677,12 @@ function render() {
     }
     // Rotation handle: a circle joined to the box by a line, with a
     // curved arrow inside it.
-    const rot = rotationHandle();
+    const rot = geom.rotation;
     if (rot) {
       ctx.strokeStyle = "#2563eb";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(rot.x, rot.edgeY);
+      ctx.moveTo(rot.edgeX, rot.edgeY);
       ctx.lineTo(rot.x, rot.y);
       ctx.stroke();
       ctx.fillStyle = "#ffffff";
@@ -1469,9 +1478,12 @@ function groupOf(stroke) {
 
 // Undo needs a deep copy here: a move/resize rewrites the selected
 // strokes' points in place, so the shallow slice snapshot() takes would
-// be mutated along with the live strokes.
+// be mutated along with the live strokes. The entry also carries the
+// bed size and the per-group selection-box frames (captureUndoState),
+// so undoing a rotate or a bed-orientation toggle restores the box
+// angle too.
 function snapshotDeep() {
-  state.undoStack.push(cloneStrokes(state.strokes));
+  state.undoStack.push(captureUndoState());
   if (state.undoStack.length > 50) state.undoStack.shift();
   state.redoStack = [];
 }
@@ -1504,43 +1516,97 @@ function selectableStrokeAt(point) {
   return null;
 }
 
-// Selection handles in canvas pixels: corners scale both axes, edges one.
-function selectionHandles() {
-  const box = groupBBox(selectionStrokes());
-  if (!box) return [];
-  const { minX, minY, maxX, maxY } = box;
-  const x = (nx) => nx * state.canvasWidth, y = (ny) => ny * state.canvasHeight;
-  const midX = (minX + maxX) / 2, midY = (minY + maxY) / 2;
-  return [
-    { id: "nw", x: x(minX), y: y(minY) },
-    { id: "n", x: x(midX), y: y(minY) },
-    { id: "ne", x: x(maxX), y: y(minY) },
-    { id: "e", x: x(maxX), y: y(midY) },
-    { id: "se", x: x(maxX), y: y(maxY) },
-    { id: "s", x: x(midX), y: y(maxY) },
-    { id: "sw", x: x(minX), y: y(maxY) },
-    { id: "w", x: x(minX), y: y(midY) },
-  ];
+// The selection's rotation, in radians: the live angle while a drag is
+// in progress, otherwise the angle stored for the selected group
+// (0 when the group was never rotated).
+function selectionAngle() {
+  const drag = state.selectDrag;
+  if (drag && drag.frame) return drag.frame.angle;
+  const strokes = selectionStrokes();
+  const group = strokes.length ? strokes[0].group : null;
+  const frame = group ? state.groupFrames[group] : null;
+  return frame ? frame.angle : 0;
 }
 
-// Rotation handle, PowerPoint-style: a circle above the top edge of the
-// selection, joined to it by a short line. Dragging it rotates the group
-// about the centre of its bounding box. If the box touches the top of
-// the bed there is no room above, so the handle flips below the box.
-function rotationHandle() {
-  const box = groupBBox(selectionStrokes());
+// The selection box in the group's own frame, PowerPoint-style: the
+// frame stored for the group (its angle, centre, and size in mm),
+// projected to screen pixels. A group with no frame is unrotated and
+// its box is the axis-aligned bounds of its strokes. While a drag is
+// in progress the drag's live frame is used, so the box turns, moves,
+// and grows with the group as it is dragged. The frame is stored
+// explicitly (rather than derived from the points) because a move
+// after a rotation leaves the points alone unable to say where the
+// box's centre went.
+function selectionGeometry() {
+  const strokes = selectionStrokes();
+  if (!strokes.length) return null;
+  const { width, height } = dimensions();
+  const box = groupBBox(strokes);
   if (!box) return null;
-  const midX = (box.minX + box.maxX) / 2;
-  const topY = box.minY * state.canvasHeight;
-  const bottomY = box.maxY * state.canvasHeight;
+  const drag = state.selectDrag;
+  let frame = drag && drag.frame ? drag.frame : null;
+  if (!frame) {
+    const group = strokes[0].group;
+    frame = group ? state.groupFrames[group] : null;
+  }
+  let cxMm, cyMm, wMm, hMm, angle;
+  if (frame) {
+    ({ cxMm, cyMm, wMm, hMm, angle } = frame);
+  } else {
+    cxMm = ((box.minX + box.maxX) / 2) * width;
+    cyMm = ((box.minY + box.maxY) / 2) * height;
+    wMm = (box.maxX - box.minX) * width;
+    hMm = (box.maxY - box.minY) * height;
+    angle = 0;
+  }
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  // Local (u, v) in mm relative to the centre -> screen pixels.
+  const toScreen = (u, v) => ({
+    x: (cxMm + u * cos - v * sin) / width * state.canvasWidth,
+    y: (cyMm + u * sin + v * cos) / height * state.canvasHeight,
+  });
+  const hw = wMm / 2, hh = hMm / 2;
+  const handles = [
+    { id: "nw", ...toScreen(-hw, -hh) },
+    { id: "n", ...toScreen(0, -hh) },
+    { id: "ne", ...toScreen(hw, -hh) },
+    { id: "e", ...toScreen(hw, 0) },
+    { id: "se", ...toScreen(hw, hh) },
+    { id: "s", ...toScreen(0, hh) },
+    { id: "sw", ...toScreen(-hw, hh) },
+    { id: "w", ...toScreen(-hw, 0) },
+  ];
+  const corners = [handles[0], handles[2], handles[4], handles[6]];
+  const topY = Math.min(...corners.map((c) => c.y));
+  const bottomY = Math.max(...corners.map((c) => c.y));
+  // The handle sits 24 px beyond the top edge in the box's own frame,
+  // flipping below the box when there is no room above it on the bed.
   const above = topY >= 32;
+  const offMm = 24 * height / Math.max(1, state.canvasHeight);
+  const edge = above ? handles[1] : handles[5];
+  const rot = above ? toScreen(0, -hh - offMm) : toScreen(0, hh + offMm);
   return {
-    id: "rotate",
-    x: midX * state.canvasWidth,
-    y: above ? topY - 24 : bottomY + 24,
-    // Edge the connecting line attaches to.
-    edgeY: above ? topY : bottomY,
+    box, angle, cxMm, cyMm, wMm, hMm,
+    centre: toScreen(0, 0),
+    handles, corners,
+    rotation: { id: "rotate", x: rot.x, y: rot.y, edgeX: edge.x, edgeY: edge.y },
   };
+}
+
+// Selection handles in canvas pixels: corners scale both axes, edges one.
+// Their positions follow the rotated box, so a rotated group keeps its
+// handles on its own corners and edges.
+function selectionHandles() {
+  const geom = selectionGeometry();
+  return geom ? geom.handles : [];
+}
+
+// Rotation handle, PowerPoint-style: a circle beyond the top edge of the
+// selection (in the box's own frame), joined to it by a short line.
+// Dragging it rotates the group about the centre of its bounding box.
+function rotationHandle() {
+  const geom = selectionGeometry();
+  return geom ? geom.rotation : null;
 }
 
 function handleAt(screenPoint) {
@@ -1552,9 +1618,19 @@ function handleAt(screenPoint) {
   return null;
 }
 
+// Resize cursors follow the handle's outward direction on screen, so a
+// rotated handle still points the way it resizes.
 function handleCursor(handle) {
   if (handle === "rotate") return "grab";
-  return { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize", n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize" }[handle] || "move";
+  const geom = selectionGeometry();
+  if (!geom) return "move";
+  const pos = geom.handles.find((h) => h.id === handle);
+  if (!pos) return "move";
+  const deg = (Math.atan2(pos.y - geom.centre.y, pos.x - geom.centre.x) * 180 / Math.PI + 360) % 180;
+  if (deg < 22.5 || deg >= 157.5) return "ew-resize";
+  if (deg < 67.5) return "nwse-resize";
+  if (deg < 112.5) return "ns-resize";
+  return "nesw-resize";
 }
 
 // Start a move (handle null), resize, or rotate drag. The drag replays
@@ -1563,25 +1639,41 @@ function handleCursor(handle) {
 // of deltas.
 function beginSelectDrag(point, handle) {
   const strokes = selectionStrokes();
-  const box = groupBBox(strokes);
-  if (!box) return false;
+  const geom = selectionGeometry();
+  if (!geom) return false;
+  const box = geom.box;
   // Snapshot here, not in the caller: every drag starts from a deep
   // copy of the pre-drag pane, so undo restores it exactly.
   snapshotDeep();
   const { width, height } = dimensions();
+  const group = strokes[0].group;
+  // The drag carries its own live copy of the group's box frame, so
+  // the box turns, moves, and grows with the group while it is
+  // dragged; endSelectDrag stores it back. A group with no frame is
+  // unrotated, so a rotate or resize drag starts from its
+  // axis-aligned bounds; a move needs no frame at all, since the
+  // bounds follow the points.
+  let frame = group ? state.groupFrames[group] : null;
+  if (!frame && handle) frame = { angle: 0, cxMm: geom.cxMm, cyMm: geom.cyMm, wMm: geom.wMm, hMm: geom.hMm };
   // Rotation pivots on the centre of the bounding box, in mm so the
   // angle is true on screen even when the bed isn't square.
   const pivot = handle === "rotate"
-    ? { x: ((box.minX + box.maxX) / 2) * width, y: ((box.minY + box.maxY) / 2) * height }
+    ? { x: geom.cxMm, y: geom.cyMm }
     : null;
   state.selectDrag = {
     handle,
     startPoint: point,
     box,
-    // Anchor is the corner/edge opposite the grabbed handle; a move has
-    // no anchor, and a rotation pivots on the centre instead. Kept in mm
-    // so a corner resize keeps the artwork's aspect on a non-square bed.
-    anchor: handle && handle !== "rotate" ? resizeAnchor(box, handle) : null,
+    angle: frame ? frame.angle : 0,
+    baseAngle: frame ? frame.angle : 0,
+    frame: frame ? { ...frame } : null,
+    frameStart: frame ? { ...frame } : null,
+    // Anchor is the corner/edge opposite the grabbed handle, in the
+    // box's own frame (local mm relative to the centre); a move has no
+    // anchor, and a rotation pivots on the centre instead. Resizing
+    // scales along the box's own axes, so a rotated group keeps its
+    // rotation while it grows.
+    anchorLocal: handle && handle !== "rotate" ? resizeAnchorLocal(geom, handle) : null,
     pivot,
     startAngle: pivot ? Math.atan2(point.y * height - pivot.y, point.x * width - pivot.x) : 0,
     orig: strokes.map((stroke) => stroke.map((p) => ({ x: p.x, y: p.y }))),
@@ -1589,12 +1681,13 @@ function beginSelectDrag(point, handle) {
   return true;
 }
 
-function resizeAnchor(box, handle) {
-  const { minX, minY, maxX, maxY } = box;
-  const { width, height } = dimensions();
-  const ax = handle.includes("w") ? maxX : handle.includes("e") ? minX : (minX + maxX) / 2;
-  const ay = handle.includes("n") ? maxY : handle.includes("s") ? minY : (minY + maxY) / 2;
-  return { x: ax * width, y: ay * height };
+// Opposite corner/edge of the grabbed handle, in local mm relative to
+// the box centre: the anchor a resize scales about.
+function resizeAnchorLocal(geom, handle) {
+  const hw = geom.wMm / 2, hh = geom.hMm / 2;
+  const ax = handle.includes("w") ? hw : handle.includes("e") ? -hw : 0;
+  const ay = handle.includes("n") ? hh : handle.includes("s") ? -hh : 0;
+  return { x: ax, y: ay };
 }
 
 function updateSelectDrag(point, shift = false) {
@@ -1604,13 +1697,17 @@ function updateSelectDrag(point, shift = false) {
   const { width, height } = dimensions();
   if (drag.handle === "rotate") {
     // Rotate about the pivot, replayed from the drag-start points.
-    // Shift snaps the rotation to the nearest 15 degrees.
+    // Shift snaps the rotation to the nearest 15 degrees. The live
+    // angle is kept on the drag so the selection box turns with the
+    // group while it is dragged; endSelectDrag stores it per group.
     let delta = Math.atan2(point.y * height - drag.pivot.y, point.x * width - drag.pivot.x) - drag.startAngle;
     delta = Math.atan2(Math.sin(delta), Math.cos(delta));
     if (shift) {
       const step = Math.PI / 12;
       delta = Math.round(delta / step) * step;
     }
+    drag.angle = drag.baseAngle + delta;
+    if (drag.frame) drag.frame.angle = drag.angle;
     const cos = Math.cos(delta), sin = Math.sin(delta);
     strokes.forEach((stroke, index) => {
       const orig = drag.orig[index];
@@ -1631,22 +1728,34 @@ function updateSelectDrag(point, shift = false) {
     const minOverlapY = Math.max(0.1 * (drag.box.maxY - drag.box.minY), 0.01);
     dx = Math.max(minOverlapX - drag.box.maxX, Math.min(1 - minOverlapX - drag.box.minX, point.x - drag.startPoint.x));
     dy = Math.max(minOverlapY - drag.box.maxY, Math.min(1 - minOverlapY - drag.box.minY, point.y - drag.startPoint.y));
+    // The live frame follows the move, so the box tracks the group.
+    if (drag.frame) {
+      drag.frame.cxMm = drag.frameStart.cxMm + dx * width;
+      drag.frame.cyMm = drag.frameStart.cyMm + dy * height;
+    }
   } else {
-    // Resize about the anchor, in mm. Corners scale uniformly (the axis
-    // that moved most wins); edges stretch one axis only. The scale never
-    // flips or vanishes (0.05–10x), and the group may grow off the bed as
-    // long as a strip of it stays on — if the candidate scale would push
-    // it fully off, back off toward no change.
-    const anchor = drag.anchor;
-    const px = point.x * width, py = point.y * height;
-    const boxMm = { minX: drag.box.minX * width, maxX: drag.box.maxX * width, minY: drag.box.minY * height, maxY: drag.box.maxY * height };
-    const axisScale = (pointer, anchorValue, low, high) => {
-      if (anchorValue === low) return (pointer - anchorValue) / (high - anchorValue);
-      if (anchorValue === high) return (anchorValue - pointer) / (anchorValue - low);
+    // Resize about the anchor, in the box's own frame: the pointer is
+    // brought into local mm (relative to the centre, un-rotated), the
+    // scale is worked out there, and each point is scaled about the
+    // anchor in that frame and rotated back. Corners scale uniformly
+    // (the axis that moved most wins); edges stretch one axis only.
+    // The scale never flips or vanishes (0.05–10x), and the group may
+    // grow off the bed as long as a strip of it stays on — if the
+    // candidate scale would push it fully off, back off toward no change.
+    const cos = Math.cos(drag.frameStart.angle), sin = Math.sin(drag.frameStart.angle);
+    const toLocal = (px, py) => {
+      const dx = px - drag.frameStart.cxMm, dy = py - drag.frameStart.cyMm;
+      return { x: dx * cos + dy * sin, y: -dx * sin + dy * cos };
+    };
+    const anchor = drag.anchorLocal;
+    const pointer = toLocal(point.x * width, point.y * height);
+    const axisScale = (pointerValue, anchorValue, low, high) => {
+      if (anchorValue === low) return (pointerValue - anchorValue) / (high - anchorValue);
+      if (anchorValue === high) return (anchorValue - pointerValue) / (anchorValue - low);
       return 1;
     };
-    const rawSx = axisScale(px, anchor.x, boxMm.minX, boxMm.maxX);
-    const rawSy = axisScale(py, anchor.y, boxMm.minY, boxMm.maxY);
+    const rawSx = axisScale(pointer.x, anchor.x, -drag.frameStart.wMm / 2, drag.frameStart.wMm / 2);
+    const rawSy = axisScale(pointer.y, anchor.y, -drag.frameStart.hMm / 2, drag.frameStart.hMm / 2);
     const limitScale = (s) => Math.max(0.05, Math.min(10, s));
     if (drag.handle.length === 2) {
       const s = Math.abs(rawSx - 1) >= Math.abs(rawSy - 1) ? rawSx : rawSy;
@@ -1657,31 +1766,66 @@ function updateSelectDrag(point, shift = false) {
     } else {
       sy = limitScale(rawSy);
     }
-    const scaledBox = (testSx, testSy) => {
-      const ax = anchor.x / width, ay = anchor.y / height;
-      return {
-        minX: ax + (drag.box.minX - ax) * testSx, maxX: ax + (drag.box.maxX - ax) * testSx,
-        minY: ay + (drag.box.minY - ay) * testSy, maxY: ay + (drag.box.maxY - ay) * testSy,
-      };
+    // The scaled box's corners, back in world mm, for the on-bed check.
+    const scaledCorners = (testSx, testSy) => {
+      const corners = [];
+      for (const [cu, cv] of [[-drag.frameStart.wMm / 2, -drag.frameStart.hMm / 2], [drag.frameStart.wMm / 2, -drag.frameStart.hMm / 2], [drag.frameStart.wMm / 2, drag.frameStart.hMm / 2], [-drag.frameStart.wMm / 2, drag.frameStart.hMm / 2]]) {
+        const su = anchor.x + (cu - anchor.x) * testSx;
+        const sv = anchor.y + (cv - anchor.y) * testSy;
+        corners.push({
+          x: (drag.frameStart.cxMm + su * cos - sv * sin) / width,
+          y: (drag.frameStart.cyMm + su * sin + sv * cos) / height,
+        });
+      }
+      return corners;
     };
-    const staysOnBed = (box) => Math.min(box.maxX, 1) - Math.max(box.minX, 0) >= 0.05
-      && Math.min(box.maxY, 1) - Math.max(box.minY, 0) >= 0.05;
-    if (!staysOnBed(scaledBox(sx, sy)) && staysOnBed(scaledBox(1, 1))) {
+    const staysOnBed = (corners) => {
+      const minX = Math.min(...corners.map((c) => c.x)), maxX = Math.max(...corners.map((c) => c.x));
+      const minY = Math.min(...corners.map((c) => c.y)), maxY = Math.max(...corners.map((c) => c.y));
+      return Math.min(maxX, 1) - Math.max(minX, 0) >= 0.05
+        && Math.min(maxY, 1) - Math.max(minY, 0) >= 0.05;
+    };
+    if (!staysOnBed(scaledCorners(sx, sy)) && staysOnBed(scaledCorners(1, 1))) {
       let lo = 0, hi = 1; // t: 0 = candidate scale, 1 = no change (passes)
       for (let i = 0; i < 12; i++) {
         const mid = (lo + hi) / 2;
-        if (staysOnBed(scaledBox(1 + (sx - 1) * mid, 1 + (sy - 1) * mid))) hi = mid; else lo = mid;
+        if (staysOnBed(scaledCorners(1 + (sx - 1) * mid, 1 + (sy - 1) * mid))) hi = mid; else lo = mid;
       }
       sx = 1 + (sx - 1) * hi;
       sy = 1 + (sy - 1) * hi;
+    }
+    // The live frame follows the resize: the box grows about the
+    // anchor in its own frame, so its centre shifts with it.
+    if (drag.frame) {
+      const f = drag.frameStart;
+      const lu = anchor.x * (1 - sx);
+      const lv = anchor.y * (1 - sy);
+      drag.frame.wMm = f.wMm * sx;
+      drag.frame.hMm = f.hMm * sy;
+      drag.frame.cxMm = f.cxMm + lu * cos - lv * sin;
+      drag.frame.cyMm = f.cyMm + lu * sin + lv * cos;
     }
   }
   strokes.forEach((stroke, index) => {
     const orig = drag.orig[index];
     for (let i = 0; i < stroke.length; i++) {
       const ox = orig[i].x * width, oy = orig[i].y * height;
-      const nx = drag.handle ? drag.anchor.x + (ox - drag.anchor.x) * sx : ox + dx * width;
-      const ny = drag.handle ? drag.anchor.y + (oy - drag.anchor.y) * sy : oy + dy * height;
+      let nx, ny;
+      if (!drag.handle) {
+        // Move: translate in world mm.
+        nx = ox + dx * width;
+        ny = oy + dy * height;
+      } else {
+        // Resize: scale about the anchor in the box's own frame.
+        const f = drag.frameStart;
+        const cos = Math.cos(f.angle), sin = Math.sin(f.angle);
+        const lx = (ox - f.cxMm) * cos + (oy - f.cyMm) * sin;
+        const ly = -(ox - f.cxMm) * sin + (oy - f.cyMm) * cos;
+        const su = drag.anchorLocal.x + (lx - drag.anchorLocal.x) * sx;
+        const sv = drag.anchorLocal.y + (ly - drag.anchorLocal.y) * sy;
+        nx = f.cxMm + su * cos - sv * sin;
+        ny = f.cyMm + su * sin + sv * cos;
+      }
       // No clamp to [0,1]: points may sit off the bed, and only the
       // on-bed part plots (generateGcode clips). The move/resize clamps
       // above are what keep part of the group on the page.
@@ -1692,6 +1836,19 @@ function updateSelectDrag(point, shift = false) {
 }
 
 function endSelectDrag() {
+  const drag = state.selectDrag;
+  // A finished drag stores the group's box frame back, so the box
+  // keeps the group's new angle, position, and size when it is
+  // selected again later (and undo, which restores the pre-drag
+  // snapshot, restores the old frame with it).
+  if (drag && drag.frame) {
+    const strokes = selectionStrokes();
+    const group = strokes.length ? strokes[0].group : null;
+    if (group) {
+      const angle = Math.atan2(Math.sin(drag.frame.angle), Math.cos(drag.frame.angle));
+      state.groupFrames[group] = { ...drag.frame, angle };
+    }
+  }
   state.selectDrag = null;
   render();
   updateUi();
@@ -1704,6 +1861,26 @@ function deleteSelection() {
   markGalleryCopyEdited();
   state.strokes = state.strokes.filter((stroke) => !strokes.includes(stroke));
   clearSelection();
+  render();
+  updateUi();
+}
+
+// Arrow keys nudge the selection, PowerPoint-style: 1 mm, or 10 mm
+// with Shift. The move is clamped like a drag so the group can't be
+// nudged entirely off the bed.
+function nudgeSelection(dxMm, dyMm) {
+  const strokes = selectionStrokes();
+  const box = groupBBox(strokes);
+  if (!box) return;
+  const { width, height } = dimensions();
+  const minOverlapX = Math.max(0.1 * (box.maxX - box.minX), 0.01);
+  const minOverlapY = Math.max(0.1 * (box.maxY - box.minY), 0.01);
+  const dx = Math.max(minOverlapX - box.maxX, Math.min(1 - minOverlapX - box.minX, dxMm / width));
+  const dy = Math.max(minOverlapY - box.maxY, Math.min(1 - minOverlapY - box.minY, dyMm / height));
+  if (!dx && !dy) return;
+  snapshotDeep();
+  markGalleryCopyEdited();
+  for (const stroke of strokes) for (const point of stroke) { point.x += dx; point.y += dy; }
   render();
   updateUi();
 }
@@ -2203,12 +2380,18 @@ function redo() {
 // be stretched by the new bed.
 function captureUndoState() {
   const { width, height } = dimensions();
-  return { strokes: cloneStrokes(state.strokes), width, height };
+  const frames = {};
+  for (const [group, frame] of Object.entries(state.groupFrames)) frames[group] = { ...frame };
+  return { strokes: cloneStrokes(state.strokes), width, height, frames };
 }
 
 function restoreUndoState(entry) {
   if (Array.isArray(entry)) { state.strokes = entry; return; }
   state.strokes = entry.strokes;
+  if (entry.frames) {
+    state.groupFrames = {};
+    for (const [group, frame] of Object.entries(entry.frames)) state.groupFrames[group] = { ...frame };
+  }
   $("#workWidth").value = entry.width;
   $("#workHeight").value = entry.height;
   updateBedAspect();
@@ -3233,6 +3416,12 @@ window.addEventListener("keydown", (event) => {
   const key = event.key.toLowerCase();
   if (key === "escape") { if (state.selection.length) { clearSelection(); render(); } return; }
   if ((key === "delete" || key === "backspace") && state.drawingTool === "select") { deleteSelection(); return; }
+  if (key.startsWith("arrow") && state.drawingTool === "select" && state.selection.length) {
+    event.preventDefault();
+    const step = event.shiftKey ? 10 : 1;
+    nudgeSelection(key === "arrowright" ? step : key === "arrowleft" ? -step : 0, key === "arrowdown" ? step : key === "arrowup" ? -step : 0);
+    return;
+  }
   if (toolKeys[key]) { setDrawingTool(toolKeys[key]); return; }
   if (/^[1-8]$/.test(key)) {
     activeMarker = Number(key) - 1;
@@ -3427,6 +3616,17 @@ function setBedOrientation(target) {
   };
   for (const stroke of state.strokes) rotateStroke(stroke);
   if (state.activeStroke) rotateStroke(state.activeStroke);
+  // The artwork turned with the paper, so the stored selection-box
+  // frames turn with it: each frame's centre rotates like a point, its
+  // width/height swap with the bed, and its angle gains the quarter
+  // turn, so a rotated group's box stays rotated with the group.
+  const turn = clockwise ? Math.PI / 2 : -Math.PI / 2;
+  for (const [group, frame] of Object.entries(state.groupFrames)) {
+    const nx = 1 - frame.cyMm / height;
+    const ny = frame.cxMm / width;
+    const angle = Math.atan2(Math.sin(frame.angle + turn), Math.cos(frame.angle + turn));
+    state.groupFrames[group] = { angle, cxMm: nx * height, cyMm: ny * width, wMm: frame.hMm, hMm: frame.wMm };
+  }
   state.textPreview = null;
   state.textPreviewPoint = null;
   $("#workWidth").value = height;

@@ -346,6 +346,63 @@ document.querySelector('#app').onload = async ({ target }) => {
     check(splashShown(), 'Back from a freehand drawing returns to the main menu');
     check(evaluate('state.strokes.length') === 1, 'Back from a freehand drawing keeps the drawing so Draw can resume it');
     evaluate('showView("draw");');
+    // Rotated selection box, PowerPoint-style: rotating a group turns
+    // its box and handles with it, the angle sticks when the group is
+    // selected again, undo restores the upright box, and resizing a
+    // rotated group scales along its own axes without losing the angle.
+    evaluate('state.strokes = [[{x:0.2,y:0.2},{x:0.3,y:0.2},{x:0.3,y:0.3}]]; Object.assign(state.strokes[0], {color:"#e42e2a", shape:true, group:"import-rot"}); setDrawingTool("select"); selectStrokes(state.strokes); render();');
+    const rotCw = evaluate('state.canvasWidth');
+    const rotCh = evaluate('state.canvasHeight');
+    evaluate('beginSelectDrag({x:0.25,y:0.25-0.3},"rotate"); updateSelectDrag({x:0.25+0.3,y:0.25}); endSelectDrag();');
+    check(Math.abs(evaluate('state.groupFrames["import-rot"] && state.groupFrames["import-rot"].angle') - Math.PI / 2) < 0.01, 'Rotating a group stores its angle');
+    const rotBoxAfter = JSON.parse(evaluate('JSON.stringify(groupBBox(selectionStrokes()))'));
+    const rotHandles = JSON.parse(evaluate('JSON.stringify(selectionHandles())'));
+    const nHandle = rotHandles.find((h) => h.id === 'n');
+    check(Math.abs(nHandle.x - rotBoxAfter.maxX * rotCw) < 2 && Math.abs(nHandle.y - (rotBoxAfter.minY + rotBoxAfter.maxY) / 2 * rotCh) < 2, 'After a 90-degree rotation the top handle sits on the right side of the box');
+    evaluate('clearSelection(); selectStrokes(state.strokes); render();');
+    const nHandleAgain = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'n');
+    check(Math.abs(nHandleAgain.x - rotBoxAfter.maxX * rotCw) < 2, 'The rotated box is still rotated when the group is selected again');
+    w.undo();
+    check(evaluate('state.groupFrames["import-rot"]') === undefined, 'Undoing a rotation clears the stored angle');
+    evaluate('selectStrokes(state.strokes); render();');
+    const nHandleUndone = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'n');
+    const rotBoxUndone = JSON.parse(evaluate('JSON.stringify(groupBBox(selectionStrokes()))'));
+    check(Math.abs(nHandleUndone.y - rotBoxUndone.minY * rotCh) < 2 && Math.abs(nHandleUndone.x - (rotBoxUndone.minX + rotBoxUndone.maxX) / 2 * rotCw) < 2, 'After undo the top handle is back on top');
+    w.redo();
+    evaluate('selectStrokes(state.strokes); render();');
+    check(Math.abs(evaluate('state.groupFrames["import-rot"] && state.groupFrames["import-rot"].angle') - Math.PI / 2) < 0.01, 'Redo re-applies the rotation');
+    const seHandle = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'se');
+    const boxBeforeResize = JSON.parse(evaluate('JSON.stringify(groupBBox(selectionStrokes()))'));
+    evaluate(`beginSelectDrag({x:${seHandle.x / rotCw},y:${seHandle.y / rotCh}},"se"); updateSelectDrag({x:0.15,y:0.33}); endSelectDrag();`);
+    check(Math.abs(evaluate('state.groupFrames["import-rot"] && state.groupFrames["import-rot"].angle') - Math.PI / 2) < 0.01, 'Resizing a rotated group keeps its rotation');
+    const boxAfterResize = JSON.parse(evaluate('JSON.stringify(groupBBox(selectionStrokes()))'));
+    check(boxAfterResize.maxX - boxAfterResize.minX > boxBeforeResize.maxX - boxBeforeResize.minX + 0.03, 'Resizing a rotated group grows it');
+    w.undo();
+    // Moving a rotated group moves its box with it: the box stays
+    // rotated and keeps tracking the group instead of snapping back
+    // to the unrotated bounds.
+    evaluate('selectStrokes(state.strokes); beginSelectDrag({x:0.25,y:0.25},null); updateSelectDrag({x:0.35,y:0.30}); endSelectDrag();');
+    check(Math.abs(evaluate('state.groupFrames["import-rot"] && state.groupFrames["import-rot"].angle') - Math.PI / 2) < 0.01, 'Moving a rotated group keeps its rotation');
+    const moveBoxAfter = JSON.parse(evaluate('JSON.stringify(groupBBox(selectionStrokes()))'));
+    const nHandleMoved = JSON.parse(evaluate('JSON.stringify(selectionHandles())')).find((h) => h.id === 'n');
+    check(Math.abs(nHandleMoved.x - moveBoxAfter.maxX * rotCw) < 2 && Math.abs(nHandleMoved.y - (moveBoxAfter.minY + moveBoxAfter.maxY) / 2 * rotCh) < 2, 'After moving a rotated group the top handle is still on the right side of the moved box');
+    w.undo();
+    // Arrow keys nudge the selection: 1 mm, or 10 mm with Shift, and
+    // the nudges are undoable.
+    w.undo(); // back to the unrotated shape for the nudge checks
+    evaluate('setDrawingTool("select"); selectStrokes(state.strokes); render();');
+    w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    const nudged = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
+    check(Math.abs(nudged.x - (0.2 + 1 / 118)) < 0.001 && Math.abs(nudged.y - 0.2) < 0.001, 'ArrowRight nudges the selection 1 mm right');
+    w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, bubbles: true }));
+    const nudgedBig = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
+    check(Math.abs(nudgedBig.x - (0.2 + 1 / 118)) < 0.001 && Math.abs(nudgedBig.y - (0.2 + 10 / 140)) < 0.001, 'Shift+ArrowDown nudges the selection 10 mm down');
+    w.undo();
+    const nudgeUndo1 = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
+    check(Math.abs(nudgeUndo1.y - 0.2) < 0.001 && Math.abs(nudgeUndo1.x - (0.2 + 1 / 118)) < 0.001, 'Undoing a nudge restores the previous position');
+    w.undo();
+    const nudgeUndo2 = JSON.parse(evaluate('JSON.stringify(state.strokes[0][0])'));
+    check(Math.abs(nudgeUndo2.x - 0.2) < 0.001 && Math.abs(nudgeUndo2.y - 0.2) < 0.001, 'Undoing the second nudge restores the original position');
     const sample = new URLSearchParams(location.search).get('sample');
     if (sample) {
       w.testFillStrokes = await convert(await (await fetch(sample)).text());
