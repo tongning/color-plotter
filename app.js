@@ -3842,6 +3842,21 @@ updateMarkerSelection();
 for (const selector of ["#goSvg", "#importSvgButton"]) {
   $(selector).addEventListener("click", () => $("#svgFile").click());
 }
+// Read an SVG file as text, transparently decompressing .svgz (gzip)
+// files, which Inkscape and friends produce and a plain text read would
+// hand the importer as binary garbage.
+async function readSvgFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (typeof DecompressionStream === "undefined") {
+      throw new Error("This is a compressed SVG (.svgz) and this browser cannot decompress it. Unzip it first.");
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).text();
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 // Shared by SVG file import and photo-to-sketch conversion: load SVG text
 // through the same import path (colour matching, bed fit, undo snapshot).
 // File imports are additive (`{ additive: true }`): they land on top of
@@ -3931,7 +3946,7 @@ $("#svgFile").addEventListener("change", async (event) => {
   $("#importSvgButton").disabled = true;
   $("#goSvg").disabled = true;
   try {
-    await importSvgText(await file.text(), file.name, { additive: true });
+    await importSvgText(await readSvgFile(file), file.name, { additive: true });
   } catch (error) {
     showToast(error.message || "Could not import this SVG.", "error");
   } finally {

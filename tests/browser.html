@@ -106,6 +106,16 @@ document.querySelector('#app').onload = async ({ target }) => {
       try { await convert(svg('<text x="0" y="20">Hi</text>')); } catch { rejected = true; }
       check(rejected, 'Text-only SVG still reports no plottable paths');
     }
+    paths = await convert('<!doctype html><html><body><svg viewBox="0 0 100 100"><path fill="none" stroke="red" d="M0 0L100 100"/></svg></body></html>');
+    check(paths.length === 1, 'HTML page with inline SVG is salvaged');
+    paths = await convert('<path fill="none" stroke="red" d="M0 0L100 100"/>');
+    check(paths.length === 1, 'Bare SVG fragment without a root imports');
+    paths = await convert(svg('<g>'.repeat(1500) + '<path fill="none" stroke="red" d="M0 0L50 50"/>' + '</g>'.repeat(1500) + '<path fill="none" stroke="blue" d="M0 100L100 0"/>'));
+    check(paths.length === 1 && paths[0].color === '#0000ff', 'Pathologically deep nesting does not kill the import');
+    {
+      const gz = await new Response(new Blob([svg('<path d="M0 0L1 1"/>')]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+      check((await w.readSvgFile(new w.File([gz], 'x.svgz'))).includes('<svg'), 'Compressed .svgz files decompress');
+    }
     paths = await convert(svg('<script>parent.hacked=true<\/script><path onload="parent.hacked=true" stroke="red" fill="none" d="M0 0L100 100"/>'));
     check(!w.hacked && !w.document.querySelector('iframe'), 'Imported script and event attributes never execute; temporary frame is removed');
     evaluate(`state.strokes = ['#e53935','#e53935','#3367d6','#ff0000'].map((color,i) => Object.assign([{x:.1,y:.1+i*.15},{x:.8,y:.1+i*.15}], {color,shape:true}));`);

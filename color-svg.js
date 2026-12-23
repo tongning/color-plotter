@@ -51,12 +51,30 @@
   // Keep compound-path moves separate, including relative moves following a close.
   // Otherwise getPointAtLength would draw a connector between independent paths.
   function splitPath(data) {
-    const tokens = data.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?/g) || [];
     const counts = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7 };
     let i = 0, command = "", x = 0, y = 0, sx = 0, sy = 0, part = "";
     const parts = [];
-    while (i < tokens.length) {
-      if (/^[a-z]$/i.test(tokens[i])) command = tokens[i++];
+    const skipSeparators = () => { while (i < data.length && /[\s,]/.test(data[i])) i++; };
+    const hasNumber = () => { skipSeparators(); return i < data.length && /[-+.\d]/.test(data[i]); };
+    // Arc flags are single characters and may be packed against the
+    // following coordinate ("A10 10 0 0110 10" is flags 0,1 then x=10),
+    // which a plain number tokenizer misreads. Read them as flags.
+    function readNumber(flag) {
+      skipSeparators();
+      if (flag) {
+        if (data[i] === "0" || data[i] === "1") return Number(data[i++]);
+        throw new Error("The SVG contains invalid path data.");
+      }
+      const match = /^[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?/.exec(data.slice(i));
+      if (!match) throw new Error("The SVG contains invalid path data.");
+      i += match[0].length;
+      return Number(match[0]);
+    }
+    while (true) {
+      skipSeparators();
+      if (i >= data.length) break;
+      if (/[a-z]/i.test(data[i])) command = data[i++];
+      if (!command) throw new Error("The SVG contains invalid path data.");
       const upper = command.toUpperCase();
       const relative = command !== upper;
       if (upper === "Z") {
@@ -64,10 +82,10 @@
         continue;
       }
       const count = counts[upper];
-      if (!count || i + count > tokens.length) throw new Error("The SVG contains invalid path data.");
-      const values = tokens.slice(i, i + count).map(Number);
+      if (!count) throw new Error("The SVG contains invalid path data.");
+      const values = [];
+      for (let k = 0; k < count; k++) values.push(readNumber(upper === "A" && (k === 3 || k === 4)));
       if (values.some((v) => !Number.isFinite(v))) throw new Error("The SVG contains invalid path coordinates.");
-      i += count;
       if (upper === "H") x = values[0] + (relative ? x : 0);
       else if (upper === "V") y = values[0] + (relative ? y : 0);
       else {
@@ -179,8 +197,25 @@
       if (now - lastYield >= 8) { lastYield = now; await yieldUi(); }
     };
     const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
-    const source = parsed.documentElement;
-    if (source.localName !== "svg" || parsed.querySelector("parsererror")) throw new Error("This file is not a valid SVG.");
+    let source = parsed.documentElement;
+    if (!source || source.localName !== "svg" || parsed.querySelector("parsererror")) {
+      // Salvage near-SVGs instead of rejecting them: an HTML page with an
+      // inline <svg> (a common mis-download), or a bare fragment of SVG
+      // elements with no root. The same whitelist copy below still
+      // decides what is allowed into the isolated frame.
+      const inline = new DOMParser().parseFromString(text, "text/html").querySelector("svg");
+      if (inline) {
+        source = inline;
+      } else {
+        const fragment = text.replace(/^\s*<\?xml[\s\S]*?\?>/, "").replace(/^\s*<!DOCTYPE[^>]*>/i, "");
+        const wrapped = new DOMParser().parseFromString(
+          `<svg xmlns="http://www.w3.org/2000/svg">${fragment}</svg>`, "image/svg+xml");
+        if (wrapped.querySelector("parsererror") || !wrapped.documentElement.children.length) {
+          throw new Error("This file is not a valid SVG.");
+        }
+        source = wrapped.documentElement;
+      }
+    }
 
     // Isolate SVG CSS from the app. Imported scripts/events/links are never copied;
     // CSP also blocks external styles, images, fonts and other resource requests.
@@ -188,7 +223,10 @@
     frame.setAttribute("sandbox", "allow-same-origin");
     frame.setAttribute("aria-hidden", "true");
     frame.style.cssText = "position:fixed;left:-10000px;top:0;width:480px;height:480px;border:0;visibility:hidden";
-    const ready = new Promise((resolve) => { frame.onload = resolve; });
+    const ready = new Promise((resolve, reject) => {
+      frame.onload = resolve;
+      setTimeout(() => reject(new Error("Could not start the SVG importer.")), 10000);
+    });
     frame.srcdoc = '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'"><style>html,body{margin:0;width:480px;height:480px}svg{display:block}</style><body></body>';
     document.body.append(frame);
     try {
@@ -207,6 +245,13 @@
       // with nothing plottable at all still errors.
       const skipped = { text: 0, elements: {}, paint: 0, paintDropped: 0, dashes: 0, markers: 0, effects: 0, invalidPaths: 0 };
       const countElement = (name) => { skipped.elements[name] = (skipped.elements[name] || 0) + 1; };
+      const noPathsError = () => {
+        const bits = [];
+        if (skipped.text) bits.push(`${skipped.text} text label${skipped.text === 1 ? "" : "s"}`);
+        const elementCount = Object.values(skipped.elements).reduce((sum, count) => sum + count, 0);
+        if (elementCount) bits.push(`${elementCount} unsupported element${elementCount === 1 ? "" : "s"}`);
+        return new Error(`This SVG has no visible, supported paths to plot${bits.length ? ` (ignored ${bits.join(", ")})` : ""}.`);
+      };
       // Index the source by id so <use> references can be expanded and
       // gradient/pattern paint servers resolved, without copying defs
       // (or anything executable) into the isolated frame.
@@ -216,12 +261,13 @@
       function copyAttrs(node, result) {
         for (const attr of node.attributes) if (attributes.has(attr.name)) result.setAttribute(attr.name, attr.value);
       }
-      function copy(node, inDefs = false, useChain = new Set()) {
+      function copy(node, inDefs = false, useChain = new Set(), depth = 0) {
         const name = node.localName;
+        if (depth > 1000) { countElement(name); return null; }
         if (name === "text") { if (!inDefs) skipped.text++; return null; }
         if (name === "script" || name === "metadata") return null;
         if (inDefs && name !== "style") return null;
-        if (name === "use") return expandUse(node, useChain);
+        if (name === "use") return expandUse(node, useChain, depth);
         // <a> and <switch> are transparent containers: keep their
         // children (and inherited paint/transform) as a plain group.
         if (allowed.has(name) || name === "a" || name === "switch") {
@@ -229,7 +275,7 @@
           copyAttrs(node, result);
           if (name === "style") result.textContent = node.textContent;
           else for (const child of node.children) {
-            const clean = copy(child, inDefs || name === "defs", useChain);
+            const clean = copy(child, inDefs || name === "defs", useChain, depth + 1);
             if (clean) result.append(clean);
           }
           return result;
@@ -242,7 +288,7 @@
       // transform, x/y offset and inherited paint. Symbols get their
       // viewBox fitted into the use's width/height. External references
       // and reference cycles are skipped and counted.
-      function expandUse(node, useChain) {
+      function expandUse(node, useChain, depth = 0) {
         const href = hrefOf(node);
         const id = href.startsWith("#") ? href.slice(1) : null;
         const target = id ? byId.get(id) : null;
@@ -273,9 +319,9 @@
             }
             transform += ` translate(${ox} ${oy}) scale(${sx} ${sy}) translate(${-vb[0]} ${-vb[1]})`;
           }
-          children = [...target.children].map((child) => copy(child, false, chain)).filter(Boolean);
+          children = [...target.children].map((child) => copy(child, false, chain, depth + 1)).filter(Boolean);
         } else {
-          const clone = copy(target, false, chain);
+          const clone = copy(target, false, chain, depth + 1);
           children = clone ? [clone] : [];
         }
         if (!children.length) { countElement("use"); return null; }
@@ -307,7 +353,7 @@
             }
           } catch { /* no measurable artwork; handled below */ }
         }
-        if (!box) throw new Error("This SVG has no visible, supported paths to plot.");
+        if (!box) throw noPathsError();
         svg.setAttribute("viewBox", box.join(" "));
       }
       const raster = document.createElement("canvas"); raster.width = raster.height = SIZE;
@@ -326,7 +372,7 @@
       // missing reference) drops just that fill/stroke.
       function paintServerColor(id, seen = new Set()) {
         const node = byId.get(id);
-        if (!node || seen.has(id)) return null;
+        if (!node || seen.has(id) || seen.size > 20) return null;
         seen.add(id);
         if (node.localName === "linearGradient" || node.localName === "radialGradient") {
           const stops = [...node.children].filter((child) => child.localName === "stop");
@@ -428,7 +474,10 @@
               // paths sample every 2.5 units (0.6mm, still well under pen
               // width); short paths keep the fine step.
               const rawSteps = Math.ceil(length * scale);
-              const step = rawSteps > 6000 ? 2.5 : 1;
+              // Cap the samples per subpath: past ~200k points the pen
+              // cannot show the extra detail, but the tab can run out of
+              // memory trying. Coarser sampling beats a dead import.
+              const step = Math.max(rawSteps > 6000 ? 2.5 : 1, rawSteps / 200000);
               const steps = Math.max(1, Math.ceil(rawSteps / step));
               const points = [];
               for (let i = 0; i <= steps; i++) {
@@ -553,7 +602,7 @@
       }
       const strokes = [];
       for (const out of ordered) strokes.push(...out);
-      if (!strokes.length) throw new Error("This SVG has no visible, supported paths to plot.");
+      if (!strokes.length) throw noPathsError();
       strokes.skipped = skipped;
       strokes.skippedText = skipped.text;
       return strokes;
