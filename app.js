@@ -3897,7 +3897,27 @@ async function importSvgText(text, name, options = {}) {
   showView("draw");
   render(); updateUi();
   const tools = new Set(imported.map(toolForStroke));
-  const skipped = imported.skippedText > 0 ? `, ignored ${imported.skippedText} text label${imported.skippedText === 1 ? "" : "s"}` : "";
+  // The importer degrades instead of rejecting: say what was dropped or
+  // approximated so a missing label/effect is not a silent surprise.
+  const notes = [];
+  const skippedInfo = imported.skipped;
+  if (skippedInfo) {
+    const ignored = [];
+    const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+    if (skippedInfo.text) ignored.push(plural(skippedInfo.text, "text label"));
+    const elementCount = Object.values(skippedInfo.elements).reduce((sum, count) => sum + count, 0);
+    if (elementCount) ignored.push(plural(elementCount, "unsupported element"));
+    if (skippedInfo.invalidPaths) ignored.push(plural(skippedInfo.invalidPaths, "invalid path"));
+    if (skippedInfo.paintDropped) ignored.push(plural(skippedInfo.paintDropped, "unresolvable paint"));
+    if (ignored.length) notes.push(`ignored ${ignored.join(", ")}`);
+    if (skippedInfo.paint) notes.push("gradients/patterns flattened to solid color");
+    if (skippedInfo.dashes) notes.push("dashes drawn solid");
+    if (skippedInfo.markers) notes.push("arrow markers dropped");
+    if (skippedInfo.effects) notes.push("clips/masks/filters ignored");
+  } else if (imported.skippedText > 0) {
+    notes.push(`ignored ${imported.skippedText} text label${imported.skippedText === 1 ? "" : "s"}`);
+  }
+  const skipped = notes.length ? `; ${notes.join("; ")}` : "";
   showToast(`${additive ? "Added" : "Imported"} ${name} — ${imported.length} paths, ${tools.size} markers${skipped}`);
   // NOTE: this does not hide #importProgress. The caller hides it last,
   // after re-enabling its own buttons, so the progress line's final

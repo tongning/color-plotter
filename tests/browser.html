@@ -76,14 +76,29 @@ document.querySelector('#app').onload = async ({ target }) => {
     check(paths.filter(p => p.color === '#000000').every(p => p.every(pt => !(pt.x > 0.4 && pt.x < 0.6 && Math.abs(pt.y - 0.5) < 0.02))), 'Stroke behind an opaque colored fill is hidden');
     paths = await convert(svg('<line x1="10" y1="10" x2="90" y2="10" stroke="black" stroke-width="2"/>'));
     check(paths.length === 1, 'A stroke with no fill above it is unchanged');
-    for (const [body, label] of [
-      ['<defs><linearGradient id="g"><stop stop-color="red"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/>', 'Unsupported gradients report an error'],
-      ['<path fill="none" stroke="red" stroke-dasharray="2 2" d="M0 0L100 100"/>', 'Dashed paths report an error']
-    ]) {
-      let rejected = false;
-      try { await convert(svg(body)); } catch { rejected = true; }
-      check(rejected, label);
-    }
+    // Unsupported content degrades instead of rejecting the file.
+    paths = await convert(svg('<defs><linearGradient id="g"><stop stop-color="red"/><stop stop-color="blue"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/>'));
+    check(paths.length > 0 && paths.every(p => p.color === '#800080') && paths.skipped.paint === 1, 'Gradient fills flatten to the average stop color');
+    paths = await convert(svg('<defs><pattern id="p" width="8" height="8"><rect width="8" height="8" fill="green"/></pattern></defs><rect width="100" height="100" fill="url(#p)"/>'));
+    check(paths.length > 0 && paths.every(p => p.color === '#008000') && paths.skipped.paint === 1, 'Pattern fills flatten to a color from the pattern');
+    paths = await convert(svg('<rect width="100" height="100" fill="url(#missing) blue"/>'));
+    check(paths.length > 0 && paths.every(p => p.color === '#0000ff'), 'Unresolvable paint falls back to the fallback color');
+    paths = await convert(svg('<path fill="none" stroke="red" stroke-dasharray="2 2" d="M0 0L100 100"/>'));
+    check(paths.length === 1 && paths.skipped.dashes === 1, 'Dashed paths import drawn solid');
+    paths = await convert(svg('<defs><marker id="m"><path d="M0 0L10 5L0 10Z"/></marker><clipPath id="c"><rect width="50" height="50"/></clipPath><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs><path fill="none" stroke="red" marker-end="url(#m)" clip-path="url(#c)" filter="url(#f)" d="M0 0L100 100"/>'));
+    check(paths.length === 1 && paths.skipped.markers === 1 && paths.skipped.effects === 1, 'Markers, clips and filters are dropped, shape still imports');
+    // Inkscape/NextDraw editor junk (the exact shape of real downloads):
+    // namedview and plotdata are skipped, the artwork imports.
+    paths = await convert('<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="1000" height="1000"><defs id="defs1"/><sodipodi:namedview id="nv" pagecolor="#ffffff" inkscape:zoom="1"/><path fill="none" stroke="#ff0000" d="M0 0L1000 1000"/><plotdata application="nextdraw" layer="-2"/></svg>');
+    check(paths.length === 1 && paths[0].color === '#ff0000' && paths.skipped.elements.namedview === 1 && paths.skipped.elements.plotdata === 1, 'Editor elements (namedview, plotdata) are ignored');
+    paths = await convert(svg('<image href="photo.png" width="50" height="50"/><foreignObject width="50" height="50"><div>hi</div></foreignObject><a href="https://example.com"><path fill="none" stroke="red" d="M0 0L100 100"/></a>'));
+    check(paths.length === 1 && paths.skipped.elements.image === 1 && paths.skipped.elements.foreignObject === 1, 'Images and foreignObject are skipped, link-wrapped paths import');
+    paths = await convert(svg('<defs><path id="seg" d="M0 0L40 0" fill="none"/><symbol id="box" viewBox="0 0 10 10"><rect x="0" y="0" width="10" height="10" fill="none" stroke="blue"/></symbol></defs><use href="#seg" x="10" y="20" stroke="red"/><use href="#box" x="50" y="50" width="40" height="40"/><use href="https://example.com/x.svg#y"/>'));
+    check(paths.length === 2 && paths[0].color === '#ff0000' && Math.abs(paths[0][0].x - .1) < .001 && Math.abs(paths[0][0].y - .2) < .001 && paths[1].color === '#0000ff' && paths.skipped.elements.use === 1, 'Use and symbol references expand, external uses are skipped');
+    paths = await convert(svg('<path fill="none" stroke="red" d="M0 0L"/><path fill="none" stroke="blue" d="M0 0L100 100"/>'));
+    check(paths.length === 1 && paths[0].color === '#0000ff' && paths.skipped.invalidPaths === 1, 'One invalid path does not sink the rest of the file');
+    paths = await convert('<svg xmlns="http://www.w3.org/2000/svg"><path fill="none" stroke="red" d="M10 10L90 90"/></svg>');
+    check(paths.length === 1, 'SVG with no viewBox or size falls back to the artwork bounds');
     paths = await convert(svg('<text x="0" y="20">Hi</text><path fill="none" stroke="red" d="M0 0L100 100"/>'));
     check(paths.length === 1 && paths.skippedText === 1, 'Text elements are ignored instead of rejecting the import');
     {

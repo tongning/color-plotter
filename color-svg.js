@@ -195,58 +195,181 @@
       await ready;
       const doc = frame.contentDocument;
       const allowed = new Set(["svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "style", "defs", "title", "desc"]);
-      const attributes = new Set(["id", "class", "style", "d", "points", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "r", "cx", "cy", "viewBox", "preserveAspectRatio", "transform", "fill", "stroke", "stroke-width", "fill-rule", "color", "display", "visibility", "opacity", "fill-opacity", "stroke-opacity", "clip-path", "mask", "filter", "stroke-dasharray", "marker-start", "marker-mid", "marker-end"]);
-      // Text is ignored, not rejected: labels in a downloaded schematic
-      // (titles, dimensions, part numbers) are not plottable strokes, and
-      // failing the whole import over them blocks an otherwise good file.
-      // The count rides on the returned strokes so the import toast can
-      // say how many labels were dropped.
-      let skippedText = 0;
-      function copy(node, inDefs = false) {
-        if (!allowed.has(node.localName)) {
-          if (node.localName === "text") { if (!inDefs) skippedText++; return null; }
-          if (["script", "metadata"].includes(node.localName) || inDefs) return null;
-          throw new Error(`SVG <${node.localName}> is unsupported. Convert symbols to paths; use solid colors without effects.`);
-        }
-        const result = doc.createElementNS("http://www.w3.org/2000/svg", node.localName);
+      const attributes = new Set(["id", "class", "style", "d", "points", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "r", "cx", "cy", "viewBox", "preserveAspectRatio", "transform", "transform-origin", "fill", "stroke", "stroke-width", "fill-rule", "color", "display", "visibility", "opacity", "fill-opacity", "stroke-opacity", "clip-path", "mask", "filter", "stroke-dasharray", "marker", "marker-start", "marker-mid", "marker-end"]);
+      // Unsupported content degrades, it does not reject the file: text
+      // labels, editor junk (Inkscape's <sodipodi:namedview>, NextDraw's
+      // <plotdata>, ...), images and other unknown elements are skipped,
+      // gradients/patterns flatten to a representative solid colour,
+      // dashes plot solid, markers/clips/masks/filters are dropped, and
+      // one invalid path no longer sinks the rest. Everything dropped or
+      // approximated is counted in `skipped`, which rides on the returned
+      // strokes so the import toast can say what happened. Only a file
+      // with nothing plottable at all still errors.
+      const skipped = { text: 0, elements: {}, paint: 0, paintDropped: 0, dashes: 0, markers: 0, effects: 0, invalidPaths: 0 };
+      const countElement = (name) => { skipped.elements[name] = (skipped.elements[name] || 0) + 1; };
+      // Index the source by id so <use> references can be expanded and
+      // gradient/pattern paint servers resolved, without copying defs
+      // (or anything executable) into the isolated frame.
+      const byId = new Map();
+      for (const node of source.querySelectorAll("[id]")) if (!byId.has(node.id)) byId.set(node.id, node);
+      const hrefOf = (node) => node.getAttribute("href") || node.getAttribute("xlink:href") || "";
+      function copyAttrs(node, result) {
         for (const attr of node.attributes) if (attributes.has(attr.name)) result.setAttribute(attr.name, attr.value);
-        if (node.localName === "style") result.textContent = node.textContent;
-        else for (const child of node.children) {
-          const clean = copy(child, inDefs || node.localName === "defs");
-          if (clean) result.append(clean);
+      }
+      function copy(node, inDefs = false, useChain = new Set()) {
+        const name = node.localName;
+        if (name === "text") { if (!inDefs) skipped.text++; return null; }
+        if (name === "script" || name === "metadata") return null;
+        if (inDefs && name !== "style") return null;
+        if (name === "use") return expandUse(node, useChain);
+        // <a> and <switch> are transparent containers: keep their
+        // children (and inherited paint/transform) as a plain group.
+        if (allowed.has(name) || name === "a" || name === "switch") {
+          const result = doc.createElementNS("http://www.w3.org/2000/svg", allowed.has(name) ? name : "g");
+          copyAttrs(node, result);
+          if (name === "style") result.textContent = node.textContent;
+          else for (const child of node.children) {
+            const clean = copy(child, inDefs || name === "defs", useChain);
+            if (clean) result.append(clean);
+          }
+          return result;
         }
-        return result;
+        countElement(name);
+        return null;
+      }
+      // Expand <use href="#id"> by cloning the referenced element (which
+      // usually lives in defs) under a group carrying the use's own
+      // transform, x/y offset and inherited paint. Symbols get their
+      // viewBox fitted into the use's width/height. External references
+      // and reference cycles are skipped and counted.
+      function expandUse(node, useChain) {
+        const href = hrefOf(node);
+        const id = href.startsWith("#") ? href.slice(1) : null;
+        const target = id ? byId.get(id) : null;
+        if (!target || useChain.has(id) || useChain.size > 20 ||
+            ["style", "defs", "title", "desc", "script", "metadata"].includes(target.localName)) {
+          countElement("use");
+          return null;
+        }
+        if (target.localName === "text") { skipped.text++; return null; }
+        const chain = new Set(useChain); chain.add(id);
+        const wrapper = doc.createElementNS("http://www.w3.org/2000/svg", "g");
+        copyAttrs(node, wrapper);
+        const x = parseFloat(node.getAttribute("x")) || 0;
+        const y = parseFloat(node.getAttribute("y")) || 0;
+        const own = node.getAttribute("transform");
+        let transform = `${own ? `${own} ` : ""}translate(${x} ${y})`;
+        let children;
+        if (target.localName === "symbol" || target.localName === "svg") {
+          const vb = (target.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+          if (vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0) {
+            const w = parseFloat(node.getAttribute("width")) || vb[2];
+            const h = parseFloat(node.getAttribute("height")) || vb[3];
+            const par = target.getAttribute("preserveAspectRatio") || "";
+            let sx = w / vb[2], sy = h / vb[3], ox = 0, oy = 0;
+            if (!par.startsWith("none")) {
+              const s = par.includes("slice") ? Math.max(sx, sy) : Math.min(sx, sy);
+              ox = (w - vb[2] * s) / 2; oy = (h - vb[3] * s) / 2; sx = sy = s;
+            }
+            transform += ` translate(${ox} ${oy}) scale(${sx} ${sy}) translate(${-vb[0]} ${-vb[1]})`;
+          }
+          children = [...target.children].map((child) => copy(child, false, chain)).filter(Boolean);
+        } else {
+          const clone = copy(target, false, chain);
+          children = clone ? [clone] : [];
+        }
+        if (!children.length) { countElement("use"); return null; }
+        wrapper.setAttribute("transform", transform);
+        wrapper.append(...children);
+        return wrapper;
       }
       const svg = copy(source);
-      // An SVG without a viewBox uses its declared viewport as its coordinate space.
-      if (!svg.hasAttribute("viewBox")) {
-        const width = svg.width.baseVal.value, height = svg.height.baseVal.value;
-        if (!(width > 0 && height > 0)) throw new Error("The SVG needs a viewBox or a width and height.");
-        svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-      }
-      const box = svg.getAttribute("viewBox").trim().split(/[\s,]+/).map(Number);
-      if (box.length !== 4 || !box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0) throw new Error("The SVG has an invalid viewBox.");
       svg.setAttribute("width", SIZE); svg.setAttribute("height", SIZE);
       svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
       svg.style.setProperty("width", `${SIZE}px`, "important");
       svg.style.setProperty("height", `${SIZE}px`, "important");
       doc.body.append(svg);
+      // A missing or invalid viewBox falls back to the declared
+      // width/height, then to the artwork's own bounding box, instead of
+      // rejecting the file.
+      const declared = (svg.getAttribute("viewBox") || "").trim().split(/[\s,]+/).map(Number);
+      if (!(declared.length === 4 && declared.every(Number.isFinite) && declared[2] > 0 && declared[3] > 0)) {
+        let box = null;
+        const width = source.width && source.width.baseVal, height = source.height && source.height.baseVal;
+        if (width && height && width.value > 0 && height.value > 0 && width.unitType !== 2 && height.unitType !== 2) {
+          box = [0, 0, width.value, height.value];
+        } else {
+          try {
+            const bb = svg.getBBox();
+            if (bb.width > 0 || bb.height > 0) {
+              const pad = Math.max(bb.width, bb.height) * 0.01 || 1;
+              box = [bb.x - (bb.width ? 0 : pad / 2), bb.y - (bb.height ? 0 : pad / 2), bb.width || pad, bb.height || pad];
+            }
+          } catch { /* no measurable artwork; handled below */ }
+        }
+        if (!box) throw new Error("This SVG has no visible, supported paths to plot.");
+        svg.setAttribute("viewBox", box.join(" "));
+      }
       const raster = document.createElement("canvas"); raster.width = raster.height = SIZE;
       const context = raster.getContext("2d", { willReadFrequently: true });
-      function colorOf(value, opacity) {
-        if (value === "none" || opacity <= 0) return null;
-        if (/url\(/i.test(value)) throw new Error("Gradients and patterns are unsupported. Use solid SVG colors.");
+      function solidColor(value) {
         context.clearRect(0, 0, SIZE, SIZE);
         context.fillStyle = "#fff"; context.fillRect(0, 0, 1, 1);
-        context.globalAlpha = Math.min(1, opacity);
-        context.fillStyle = value; context.fillRect(0, 0, 1, 1); context.globalAlpha = 1;
+        context.fillStyle = value; context.fillRect(0, 0, 1, 1);
         const rgb = context.getImageData(0, 0, 1, 1).data;
         return `#${[...rgb].slice(0, 3).map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+      }
+      // A gradient flattens to the average of its stop colours and a
+      // pattern to the first solid colour inside it: a ballpoint cannot
+      // reproduce either, but the shape still plots in a related pen
+      // instead of sinking the import. Unresolvable paint (external or
+      // missing reference) drops just that fill/stroke.
+      function paintServerColor(id, seen = new Set()) {
+        const node = byId.get(id);
+        if (!node || seen.has(id)) return null;
+        seen.add(id);
+        if (node.localName === "linearGradient" || node.localName === "radialGradient") {
+          const stops = [...node.children].filter((child) => child.localName === "stop");
+          if (!stops.length && hrefOf(node).startsWith("#")) return paintServerColor(hrefOf(node).slice(1), seen);
+          const colors = stops.map((stop) => {
+            const match = (stop.getAttribute("style") || "").match(/stop-color\s*:\s*([^;]+)/i);
+            return solidColor((match ? match[1] : stop.getAttribute("stop-color") || "#000").trim());
+          });
+          if (!colors.length) return null;
+          const average = [0, 1, 2].map((i) =>
+            Math.round(colors.reduce((sum, c) => sum + parseInt(c.slice(1 + i * 2, 3 + i * 2), 16), 0) / colors.length));
+          return `#${average.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+        }
+        if (node.localName === "pattern") {
+          for (const element of node.querySelectorAll("path,rect,circle,ellipse,line,polyline,polygon")) {
+            for (const prop of ["fill", "stroke"]) {
+              const match = (element.getAttribute("style") || "").match(new RegExp(`${prop}\\s*:\\s*([^;]+)`, "i"));
+              const value = (match ? match[1] : element.getAttribute(prop) || "").trim();
+              if (value && value !== "none" && !/url\(/i.test(value)) return solidColor(value);
+            }
+          }
+        }
+        return null;
+      }
+      function colorOf(value, opacity) {
+        if (!value || value === "none" || opacity <= 0) return null;
+        const url = value.match(/url\(\s*["']?#([^"')]+)["']?\s*\)/i);
+        if (url) {
+          const resolved = paintServerColor(url[1]);
+          if (resolved) { skipped.paint++; return resolved; }
+          const fallback = value.replace(/url\([^)]*\)/i, "").trim();
+          if (fallback && fallback !== "none") { skipped.paint++; return solidColor(fallback); }
+          skipped.paintDropped++;
+          return null;
+        }
+        if (/url\(/i.test(value)) { skipped.paintDropped++; return null; }
+        return solidColor(value);
       }
       // Phase 1: collect every element's outlines, fill and stroke in
       // document order. Nothing is plotted yet.
       const elements = [...svg.querySelectorAll("path,rect,circle,ellipse,line,polyline,polygon")];
       const items = [];
+      const effectNodes = new Set();
       let elementIndex = 0;
       for (const element of elements) {
         elementIndex++;
@@ -255,14 +378,21 @@
         if (element.closest("defs")) continue;
         const style = frame.contentWindow.getComputedStyle(element);
         let opacity = 1, hidden = false;
+        const effectsHere = [];
         for (let ancestor = element; ancestor && ancestor !== doc.body; ancestor = ancestor.parentElement) {
           const computed = frame.contentWindow.getComputedStyle(ancestor);
           opacity *= Number(computed.opacity);
           if (computed.display === "none") hidden = true;
-          if ([computed.clipPath, computed.maskImage, computed.filter].some((v) => v && v !== "none")) throw new Error("Clipping, masks and filters are unsupported. Flatten them to paths first.");
+          if ([computed.clipPath, computed.maskImage, computed.filter].some((v) => v && v !== "none")) effectsHere.push(ancestor);
         }
         if (hidden || opacity === 0 || style.visibility !== "visible") continue;
-        if (style.strokeDasharray !== "none" || [style.markerStart, style.markerMid, style.markerEnd].some((v) => v && v !== "none")) throw new Error("Convert dashed strokes and arrow markers to paths before importing.");
+        // Clips, masks and filters are ignored (the shape plots
+        // unclipped/unfiltered), dashes plot solid and arrow markers
+        // drop; all counted for the import toast.
+        for (const node of effectsHere) if (!effectNodes.has(node)) { effectNodes.add(node); skipped.effects++; }
+        const dash = style.strokeDasharray;
+        if (dash && dash !== "none" && dash.split(/[\s,]+/).some((v) => parseFloat(v) > 0)) skipped.dashes++;
+        if ([style.markerStart, style.markerMid, style.markerEnd].some((v) => v && v !== "none")) skipped.markers++;
         // Match colours by their raw (fully opaque) value, not the
         // opacity-blended one: a stroke-opacity below 1 is a preview
         // rendering hint, and blending it over white before matching
@@ -278,32 +408,42 @@
         if (!matrix) continue;
         const scale = Math.max(Math.hypot(matrix.a, matrix.b), Math.hypot(matrix.c, matrix.d));
         const original = element.getAttribute("d");
-        const parts = element.localName === "path" ? splitPath(original || "") : [null];
+        let parts;
+        try {
+          parts = element.localName === "path" ? splitPath(original || "") : [null];
+        } catch {
+          skipped.invalidPaths++;
+          continue;
+        }
         const outlines = [];
         try {
           for (const part of parts) {
-            if (part !== null) element.setAttribute("d", part);
-            const length = element.getTotalLength();
-            if (!Number.isFinite(length) || length <= 0) continue;
-            // One sample per unit (0.25mm) is far finer than the 1.6mm pen
-            // can show, and getPointAtLength is the slowest call in the
-            // import — a 20k-point TSP path is ~12,000 units long. Long
-            // paths sample every 2.5 units (0.6mm, still well under pen
-            // width); short paths keep the fine step.
-            const rawSteps = Math.ceil(length * scale);
-            const step = rawSteps > 6000 ? 2.5 : 1;
-            const steps = Math.max(1, Math.ceil(rawSteps / step));
-            const points = [];
-            for (let i = 0; i <= steps; i++) {
-              const p = element.getPointAtLength(length * i / steps).matrixTransform(matrix);
-              if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) throw new Error("SVG has invalid transformed coordinates.");
-              points.push({ x: p.x / SIZE, y: p.y / SIZE });
-              if (i % 2048 === 2047) await maybeYield();
+            try {
+              if (part !== null) element.setAttribute("d", part);
+              const length = element.getTotalLength();
+              if (!Number.isFinite(length) || length <= 0) continue;
+              // One sample per unit (0.25mm) is far finer than the 1.6mm pen
+              // can show, and getPointAtLength is the slowest call in the
+              // import — a 20k-point TSP path is ~12,000 units long. Long
+              // paths sample every 2.5 units (0.6mm, still well under pen
+              // width); short paths keep the fine step.
+              const rawSteps = Math.ceil(length * scale);
+              const step = rawSteps > 6000 ? 2.5 : 1;
+              const steps = Math.max(1, Math.ceil(rawSteps / step));
+              const points = [];
+              for (let i = 0; i <= steps; i++) {
+                const p = element.getPointAtLength(length * i / steps).matrixTransform(matrix);
+                if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) throw new Error("SVG has invalid transformed coordinates.");
+                points.push({ x: p.x / SIZE, y: p.y / SIZE });
+                if (i % 2048 === 2047) await maybeYield();
+              }
+              outlines.push(points);
+            } catch {
+              skipped.invalidPaths++;
             }
-            outlines.push(points);
           }
         } finally { if (original !== null) element.setAttribute("d", original); }
-        items.push({ outlines, fill, stroke, fillRule: style.fillRule, fillOpacity });
+        if (outlines.length) items.push({ outlines, fill, stroke, fillRule: style.fillRule, fillOpacity });
       }
       // Phase 2: hidden-line removal. Walk the elements in reverse
       // (painter's algorithm): keep a running union of the opaque fill
@@ -359,7 +499,13 @@
             // The mask is thresholded at 127, so the fill's sub-pixel
             // boundary is 127 too — passing 32 would put the run
             // endpoints ~0.4px past the true edge, outside the outline.
-            const hatched = fillStrokes(mask, item.outlines, alpha, 127);
+            let hatched;
+            try {
+              hatched = fillStrokes(mask, item.outlines, alpha, 127);
+            } catch {
+              // A fill the hatcher chokes on still plots as its outline.
+              hatched = []; hatched.hasSolid = true; skipped.invalidPaths++;
+            }
             for (const path of hatched) {
               const pieces = hasOccluder ? clipAgainstMask(path, occluder) : [path];
               tagSplitPieces(pieces);
@@ -408,7 +554,8 @@
       const strokes = [];
       for (const out of ordered) strokes.push(...out);
       if (!strokes.length) throw new Error("This SVG has no visible, supported paths to plot.");
-      strokes.skippedText = skippedText;
+      strokes.skipped = skipped;
+      strokes.skippedText = skipped.text;
       return strokes;
     } finally { frame.remove(); }
   }
