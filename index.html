@@ -223,15 +223,34 @@
           <input id="textInput" type="text" placeholder="Type text, then click the canvas to place it" aria-label="Text to place" autocomplete="off">
           <label>Font
             <select id="textFont" aria-label="Text font">
-              <option value="futural" selected>Sans (Helvetica-like)</option>
-              <option value="futuram">Avant Garde-like (bold sans)</option>
-              <option value="rowmans">Serif</option>
-              <option value="scripts">Script</option>
+              <optgroup label="Line fonts">
+                <option value="futural" selected>Sans (Helvetica-like)</option>
+                <option value="futuram">Avant Garde-like (bold sans)</option>
+                <option value="rowmans">Serif</option>
+                <option value="scripts">Script</option>
+              </optgroup>
+              <optgroup label="Outline fonts">
+                <option value="adventor">TeX Gyre Adventor</option>
+                <option value="adventor-bold">TeX Gyre Adventor Bold</option>
+                <option value="adventor-italic">TeX Gyre Adventor Italic</option>
+                <option value="adventor-bolditalic">TeX Gyre Adventor Bold Italic</option>
+              </optgroup>
+              <optgroup label="Your fonts" id="textFontUserGroup">
+                <option value="__system">Load system fonts…</option>
+                <option value="__upload">Upload a font file…</option>
+              </optgroup>
+            </select>
+          </label>
+          <label>Fill
+            <select id="textFill" aria-label="Outline font fill">
+              <option value="outline" selected>Outline</option>
+              <option value="hatched">Hatched</option>
             </select>
           </label>
           <label>Size (mm)
             <input id="textSize" type="number" value="10" min="1" max="100" step="0.5" aria-label="Text size in millimetres">
           </label>
+          <input id="textFontFile" class="hidden" type="file" accept=".ttf,.otf,.woff,.woff2,font/*" aria-label="Upload a font file">
         </div>
         <p class="shortcut-help">Shortcuts: <span class="key-hint">V</span> select, <span class="key-hint">P</span> pencil, <span class="key-hint">L</span> line, <span class="key-hint">R</span> rectangle, <span class="key-hint">E</span> ellipse, <span class="key-hint">F</span> fill, <span class="key-hint">X</span> eraser, <span class="key-hint">T</span> text, <span class="key-hint">1</span>–<span class="key-hint">8</span> pick a marker. Hold <span class="key-hint">Shift</span> while dragging a line to snap it to 8 directions, or a rectangle/ellipse to make it a square/circle. With Select, drag an import or placed text to move it, drag a handle to resize it, drag the circle above it to rotate it, arrow keys nudge it 0.2 mm (Shift for 2 mm), <span class="key-hint">Delete</span> removes it.</p>
 
@@ -347,6 +366,7 @@
     <script src="fill-path.js"></script>
     <script src="vector-fill.js"></script>
     <script src="hershey.js"></script>
+    <script src="text-fonts.js"></script>
     <script src="color-svg.js"></script>
     <script src="photo-sketch.js"></script>
     <script src="app.js"></script>

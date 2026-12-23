@@ -286,6 +286,50 @@ document.querySelector('#app').onload = async ({ target }) => {
     check(evaluate('state.drawingTool') === 'select' && evaluate('state.selection.length') > 0, 'Placing text switches to the select tool with the text selected');
     const textBox = evaluate('groupBBox(state.selection)');
     check(Math.abs((textBox.maxY - textBox.minY) * 118 - 10.5) < 0.1, 'Placed text at 10.5 mm has a 10.5 mm cap height');
+    // Outline fonts: bundled Adventor loads lazily, previews as closed
+    // glyph outlines at cap height, hatches on request, and uploaded /
+    // system fonts go through the same parser.
+    const outlineSummary = JSON.parse(await evaluate(`(async () => {
+      document.querySelector("#textFont").value = "adventor";
+      document.querySelector("#textInput").value = "H";
+      document.querySelector("#textSize").value = "10";
+      document.querySelector("#textFill").value = "outline";
+      setDrawingTool("text");
+      outlineFontFor("adventor");
+      await outlineFontCache.get("adventor").promise;
+      const outline = textPreviewStrokes({ x: .1, y: .1 });
+      const ys = outline.flat().map((p) => p.y);
+      const capMm = (Math.max(...ys) - Math.min(...ys)) * physicalBed().height;
+      document.querySelector("#textFill").value = "hatched";
+      const hatched = textPreviewStrokes({ x: .1, y: .1 });
+      document.querySelector("#textFill").value = "outline";
+      const buffer = await (await fetch("vendor/texgyreadventor-regular.otf")).arrayBuffer();
+      await loadUploadedFont(new File([buffer], "uploaded.otf"));
+      const uploadValue = document.querySelector("#textFont").value;
+      const uploadPreview = textPreviewStrokes({ x: .1, y: .1 });
+      window.queryLocalFonts = async () => [{
+        postscriptName: "FakeSystemFont", fullName: "Fake System Font",
+        family: "Fake", style: "Regular",
+        blob: async () => new Blob([buffer]),
+      }];
+      await loadSystemFonts();
+      const systemOption = !!document.querySelector('option[value="system:FakeSystemFont"]');
+      document.querySelector("#textFont").value = "system:FakeSystemFont";
+      outlineFontFor("system:FakeSystemFont");
+      await outlineFontCache.get("system:FakeSystemFont").promise;
+      const systemPreview = textPreviewStrokes({ x: .1, y: .1 });
+      return JSON.stringify({
+        outlineCount: outline.length, capMm,
+        hatchedCount: hatched.length,
+        uploadValue, uploadCount: uploadPreview.length,
+        systemOption, systemCount: systemPreview.length,
+      });
+    })()`));
+    check(outlineSummary.outlineCount >= 1 && Math.abs(outlineSummary.capMm - 10) < 0.2, 'Bundled Adventor previews as outlines at cap height');
+    check(outlineSummary.hatchedCount > outlineSummary.outlineCount, 'Hatched fill adds hatch strokes inside outline text');
+    check(outlineSummary.uploadValue.startsWith('upload:') && outlineSummary.uploadCount >= 1, 'Uploaded font file parses and previews');
+    check(outlineSummary.systemOption && outlineSummary.systemCount >= 1, 'System fonts list, parse and preview');
+    evaluate('document.querySelector("#textFont").value = "futural"; setDrawingTool("select"); selectStrokes(state.strokes.filter((s) => s.group === "' + textGroup + '"))');
     // Selectable through the select tool: a point on its first stroke hits.
     const textPt = JSON.parse(evaluate('JSON.stringify(state.selection[0][0])'));
     check(evaluate('selectableStrokeAt({x:' + textPt.x + ',y:' + textPt.y + '})') !== null, 'Placed text is selectable with the select tool');

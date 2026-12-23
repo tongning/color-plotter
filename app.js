@@ -2092,16 +2092,232 @@ function rotateStrokesCW(strokes, centre) {
   return strokes;
 }
 
+// Outline fonts for the text tool: bundled TeX Gyre Adventor (GUST Font
+// License, vendor/GUST-FONT-LICENSE.txt), system fonts through the Local
+// Font Access API (Chrome/Edge desktop, permission-gated), and uploaded
+// font files as the everywhere fallback. All parse through the vendored
+// opentype.js, loaded lazily on first use so line-font-only sessions
+// never pay for it. Parsed fonts cache by select value; loading is
+// async, so the preview is null until the font arrives and then
+// refreshes in place.
+const BUNDLED_OUTLINE_FONTS = {
+  "adventor": "vendor/texgyreadventor-regular.otf",
+  "adventor-bold": "vendor/texgyreadventor-bold.otf",
+  "adventor-italic": "vendor/texgyreadventor-italic.otf",
+  "adventor-bolditalic": "vendor/texgyreadventor-bolditalic.otf",
+};
+const outlineFontCache = new Map(); // select value -> { font, promise }
+let systemFontData = null; // FontData[] from queryLocalFonts, once granted
+let uploadedFontSeq = 0;
+let lastTextFontValue = "futural";
+let opentypePromise = null;
+
+function isOutlineFontValue(value) {
+  return value in BUNDLED_OUTLINE_FONTS || value.startsWith("system:") || value.startsWith("upload:");
+}
+
+function ensureOpentype() {
+  if (window.opentype) return Promise.resolve(window.opentype);
+  if (!opentypePromise) {
+    opentypePromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "vendor/opentype.min.js";
+      script.onload = () => resolve(window.opentype);
+      script.onerror = () => { opentypePromise = null; reject(new Error("Could not load the font parser.")); };
+      document.head.append(script);
+    });
+  }
+  return opentypePromise;
+}
+
+async function parseOutlineFont(buffer) {
+  const opentype = await ensureOpentype();
+  return opentype.parse(buffer);
+}
+
+function refreshTextPreview() {
+  if (state.drawingTool !== "text" || !state.textPreviewPoint) return;
+  state.textPreview = textPreviewStrokes(state.textPreviewPoint);
+  render();
+}
+
+// The parsed font for a select value, or null while it loads (the load
+// refreshes the preview when it lands). Uploaded fonts are already
+// parsed and stored in the cache by the upload handler.
+function outlineFontFor(value) {
+  const cached = outlineFontCache.get(value);
+  if (cached) return cached.font;
+  const entry = { font: null, promise: null };
+  outlineFontCache.set(value, entry);
+  entry.promise = (async () => {
+    let buffer;
+    if (value in BUNDLED_OUTLINE_FONTS) {
+      const response = await fetch(BUNDLED_OUTLINE_FONTS[value]);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      buffer = await response.arrayBuffer();
+    } else if (value.startsWith("system:")) {
+      const fontData = (systemFontData || []).find((f) => f.postscriptName === value.slice(7));
+      if (!fontData) throw new Error("That system font is no longer available.");
+      buffer = await (await fontData.blob()).arrayBuffer();
+    } else {
+      throw new Error("Unknown font.");
+    }
+    entry.font = await parseOutlineFont(buffer);
+    refreshTextPreview();
+    return entry.font;
+  })().catch((error) => {
+    outlineFontCache.delete(value);
+    showToast(`Could not load that font: ${error.message || error}`, "error");
+    return null;
+  });
+  return null;
+}
+
+// Hatched-fill outline text: rasterize the glyph outlines onto the fill
+// raster in bed coordinates and run the same connected hatch the SVG
+// importer uses, plus the outlines themselves as the perimeter. Cached
+// by text/font/size/bed and translated to the hover point, so moving
+// the mouse does not re-rasterize on every move.
+let hatchedTextCache = null;
+function hatchedOutlineStrokes(polylinesMm, origin, width, height, cacheKey) {
+  if (hatchedTextCache && hatchedTextCache.key === cacheKey) {
+    const dx = origin.x - hatchedTextCache.origin.x;
+    const dy = origin.y - hatchedTextCache.origin.y;
+    return hatchedTextCache.strokes.map((stroke) => {
+      const points = stroke.map((point) => ({ x: point.x + dx, y: point.y + dy }));
+      points.shape = true;
+      return points;
+    });
+  }
+  const outlines = polylinesMm.map((line) => line.map(([x, y]) => ({
+    x: origin.x + x / width,
+    y: origin.y + y / height,
+  })));
+  const size = FILL_RASTER;
+  const raster = document.createElement("canvas");
+  raster.width = size;
+  raster.height = size;
+  const context = raster.getContext("2d", { willReadFrequently: true });
+  context.beginPath();
+  for (const line of outlines) {
+    context.moveTo(line[0].x * size, line[0].y * size);
+    for (let i = 1; i < line.length; i++) context.lineTo(line[i].x * size, line[i].y * size);
+    context.closePath();
+  }
+  context.fillStyle = "#000";
+  context.fill("evenodd");
+  const data = context.getImageData(0, 0, size, size).data;
+  const mask = new Uint8Array(size * size);
+  const alpha = new Uint8Array(size * size);
+  for (let i = 0; i < mask.length; i++) {
+    mask[i] = data[i * 4 + 3] > 127 ? 1 : 0;
+    alpha[i] = data[i * 4 + 3];
+  }
+  const strokes = [];
+  for (const path of svgFillStrokes(mask, outlines, alpha, 127)) {
+    path.shape = true;
+    strokes.push(path);
+  }
+  for (const line of outlines) {
+    line.shape = true;
+    strokes.push(line);
+  }
+  hatchedTextCache = { key: cacheKey, origin: { ...origin }, strokes };
+  // Return copies: placed strokes get group/color assigned and may be
+  // dragged, which must not mutate the cache.
+  return strokes.map((stroke) => {
+    const points = stroke.map((point) => ({ ...point }));
+    points.shape = true;
+    return points;
+  });
+}
+
+function outlineTextStrokes(text, value, sizeMm, origin, width, height) {
+  const font = outlineFontFor(value);
+  if (!font || !window.PlotterTextFonts) return [];
+  const polylinesMm = window.PlotterTextFonts.outlineText(font, text, sizeMm);
+  if (!polylinesMm.length) return [];
+  if ($("#textFill").value === "hatched") {
+    return hatchedOutlineStrokes(polylinesMm, origin, width, height,
+      JSON.stringify([value, text, sizeMm, width, height]));
+  }
+  return polylinesMm.map((line) => {
+    const points = line.map(([x, y]) => ({
+      x: origin.x + x / width,
+      y: origin.y + y / height,
+    }));
+    points.shape = true;
+    return points;
+  });
+}
+
+// Populate the font menu with the user's installed fonts. Needs the
+// Local Font Access API (Chrome/Edge desktop) and its permission
+// prompt; anywhere else, uploading a font file is the path.
+async function loadSystemFonts() {
+  if (!window.queryLocalFonts) {
+    showToast("System font access needs Chrome or Edge on desktop. Upload a font file instead.", "error");
+    return;
+  }
+  let fonts;
+  try {
+    fonts = await window.queryLocalFonts();
+  } catch {
+    showToast("System font access was not granted. Upload a font file instead.", "error");
+    return;
+  }
+  systemFontData = fonts;
+  const group = $("#textFontUserGroup");
+  const uploadOption = group.querySelector('option[value="__upload"]');
+  group.querySelector('option[value="__system"]')?.remove();
+  const seen = new Set();
+  const sorted = [...fonts].sort((a, b) =>
+    a.family.localeCompare(b.family) || a.style.localeCompare(b.style));
+  for (const fontData of sorted) {
+    if (!fontData.postscriptName || seen.has(fontData.postscriptName)) continue;
+    seen.add(fontData.postscriptName);
+    const option = document.createElement("option");
+    option.value = `system:${fontData.postscriptName}`;
+    option.textContent = fontData.fullName || fontData.postscriptName;
+    group.insertBefore(option, uploadOption);
+  }
+  showToast(`${seen.size} system fonts loaded — pick one from the Font menu.`);
+  logLine("TEXT", `loaded ${seen.size} system fonts`);
+}
+
+async function loadUploadedFont(file) {
+  try {
+    const font = await parseOutlineFont(await file.arrayBuffer());
+    const name = (font.names && font.names.fullName && font.names.fullName.en) || file.name;
+    const value = `upload:${++uploadedFontSeq}`;
+    outlineFontCache.set(value, { font, promise: Promise.resolve(font) });
+    const group = $("#textFontUserGroup");
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = name;
+    group.insertBefore(option, group.querySelector('option[value="__upload"]'));
+    $("#textFont").value = value;
+    lastTextFontValue = value;
+    refreshTextPreview();
+    showToast(`Font loaded: ${name}`);
+  } catch (error) {
+    showToast(`Could not read that font file: ${error.message || error}`, "error");
+  }
+}
+
 // The text strokes that would land at `point` with the current text,
 // font, and size inputs, in the active marker color. Null when there is
 // nothing to place. Shared by the hover preview and the click-to-place.
 function textPreviewStrokes(point) {
   const text = $("#textInput").value;
   if (!text.trim()) return null;
-  const font = window.PlotterHershey && window.PlotterHershey.fonts[$("#textFont").value];
+  const fontValue = $("#textFont").value;
   const sizeMm = safeNumber($("#textSize").value, 10, 1);
   const { width, height } = physicalBed();
-  const strokes = textStrokes(text, font, sizeMm, point, width, height);
+  const strokes = isOutlineFontValue(fontValue)
+    ? outlineTextStrokes(text, fontValue, sizeMm, point, width, height)
+    : textStrokes(text, window.PlotterHershey && window.PlotterHershey.fonts[fontValue],
+        sizeMm, point, width, height);
   if (!strokes.length) return null;
   // In landscape view the paper is turned, so text laid out
   // left-to-right in the portrait frame would read vertically on
@@ -2451,8 +2667,30 @@ for (const button of $$('[data-drawing-tool]')) {
   button.addEventListener("click", () => setDrawingTool(button.dataset.drawingTool));
 }
 
+// The font menu's last two entries are actions, not fonts: loading the
+// system font list (permission-gated) and uploading a font file. Both
+// revert the menu to the previous font until a real font is picked.
+$("#textFont").addEventListener("change", (event) => {
+  const value = event.target.value;
+  if (value === "__system") {
+    event.target.value = lastTextFontValue;
+    loadSystemFonts();
+  } else if (value === "__upload") {
+    event.target.value = lastTextFontValue;
+    $("#textFontFile").click();
+  } else {
+    lastTextFontValue = value;
+    if (isOutlineFontValue(value)) outlineFontFor(value);
+  }
+});
+$("#textFontFile").addEventListener("change", (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (file) loadUploadedFont(file);
+});
+
 // Editing the text, font, or size refreshes the hover preview in place.
-for (const input of [$("#textInput"), $("#textFont"), $("#textSize")]) {
+for (const input of [$("#textInput"), $("#textFont"), $("#textSize"), $("#textFill")]) {
   input.addEventListener("input", () => {
     if (state.drawingTool !== "text" || !state.textPreviewPoint) return;
     state.textPreview = textPreviewStrokes(state.textPreviewPoint);
